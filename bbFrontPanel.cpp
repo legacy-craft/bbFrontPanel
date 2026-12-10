@@ -237,6 +237,12 @@ typedef LONG (WINAPI* PFN_RegOpenKeyExW)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
 typedef LONG (WINAPI* PFN_RegQueryValueExW)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
 typedef LONG (WINAPI* PFN_RegCloseKey)(HKEY);
 
+template <typename Fn>
+static void LoadProc(HMODULE mod, const char* name, Fn& out) {
+    FARPROC p = mod ? GetProcAddress(mod, name) : nullptr;
+    std::memcpy(&out, &p, sizeof(out));
+}
+
 struct RegApi {
     HMODULE hMod = nullptr;
     PFN_RegOpenKeyExW openKey = nullptr;
@@ -246,9 +252,9 @@ struct RegApi {
     RegApi() {
         hMod = LoadLibraryW(L"advapi32.dll");
         if (hMod) {
-            openKey = reinterpret_cast<PFN_RegOpenKeyExW>(GetProcAddress(hMod, "RegOpenKeyExW"));
-            queryVal = reinterpret_cast<PFN_RegQueryValueExW>(GetProcAddress(hMod, "RegQueryValueExW"));
-            closeKey = reinterpret_cast<PFN_RegCloseKey>(GetProcAddress(hMod, "RegCloseKey"));
+            LoadProc(hMod, "RegOpenKeyExW", openKey);
+            LoadProc(hMod, "RegQueryValueExW", queryVal);
+            LoadProc(hMod, "RegCloseKey", closeKey);
         }
     }
     ~RegApi() {
@@ -908,8 +914,12 @@ static HICON LoadScaledIcon(const std::wstring& path, int desiredSize) {
         (low.compare(low.size() - 4, 4, L".exe") == 0 ||
          low.compare(low.size() - 4, 4, L".ico") == 0 ||
          low.compare(low.size() - 4, 4, L".dll") == 0)) {
-        static PFN_PrivateExtractIconsW pExtract = reinterpret_cast<PFN_PrivateExtractIconsW>(
-            GetProcAddress(GetModuleHandleW(L"user32.dll"), "PrivateExtractIconsW"));
+        static PFN_PrivateExtractIconsW pExtract = nullptr;
+        static bool searched = false;
+        if (!searched) {
+            searched = true;
+            LoadProc(GetModuleHandleW(L"user32.dll"), "PrivateExtractIconsW", pExtract);
+        }
         if (pExtract) {
             HICON hIcon = nullptr;
             UINT iconId = 0;
@@ -1660,7 +1670,8 @@ static void RepositionAndShowSubpanel(AppState* app, int slotIdx) {
     int y = pt.y - subH - 2;
 
     HMONITOR mon = MonitorFromWindow(app->hwndMain, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{ sizeof(MONITORINFO) };
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(MONITORINFO);
     if (GetMonitorInfoW(mon, &mi)) {
         if (x < mi.rcWork.left) x = mi.rcWork.left;
         if (x + SUBPANEL_WIDTH > mi.rcWork.right) x = mi.rcWork.right - SUBPANEL_WIDTH;
@@ -1807,7 +1818,8 @@ static void ToggleCalendarPopup(AppState* app) {
     int x = pt.x - 40;
     int y = pt.y - calH - 4;
     HMONITOR mon = MonitorFromWindow(app->hwndMain, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{ sizeof(MONITORINFO) };
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(MONITORINFO);
     if (GetMonitorInfoW(mon, &mi)) {
         if (x < mi.rcWork.left) x = mi.rcWork.left;
         if (x + calW > mi.rcWork.right) x = mi.rcWork.right - calW;
@@ -2557,7 +2569,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     DragAcceptFiles(app.hwndSub, TRUE);
 
     SyncBBLeanConnection(&app);
-    RefreshTheme(app);
+    RefreshTheme(&app);
 
     SetTimer(hwndMain, TIMER_CLOCK, 1000, nullptr);
     SetTimer(hwndMain, TIMER_BB_CHECK, 3000, nullptr);
@@ -2572,4 +2584,3 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     }
     return static_cast<int>(msg.wParam);
 }
-```
