@@ -1,11 +1,79 @@
-<div align="center">
+# bbFrontPanel
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+**bbFrontPanel** (`bbFrontPanel.exe`) is a floating desktop launcher bar for **64-bit Windows**, modeled after the **Solaris CDE Front Panel** layout (Oracle *Using the Front Panel* guide). It integrates natively with **bbLean (Blackbox for Windows x64)** and seamlessly adapts to standard Windows when bbLean is not running.
 
-  <h1>Built with AI Studio</h2>
+Written in **C++17** using **pure Win32 APIs** (`windows.h`, `shellapi.h`, `psapi.h`, `commdlg.h`) with no external frameworks or runtime dependencies.
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+---
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Features
 
-</div>
+- **Native bbLean x64 Integration**
+  - Automatically detects `BlackboxClass`, registers via `BB_REGISTERMESSAGE`, and sets itself sticky across all virtual workspaces (`BB_SETSTICKY`).
+  - Inherits the active bbLean style dynamically by reading `blackbox.rc` (`session.styleFile`) and parsing colors, gradients, borders, button states, fonts, and workspace names—updating live on `BB_RECONFIGURE`.
+  - Connects the 4 central Switch workspace buttons to bbLean virtual workspaces (`BB_WORKSPACE` and `WM_COPYDATA` Bro@m `@BBCore.Workspace1..4`).
+- **Native Windows Fallback**
+  - When bbLean is not active, automatically adapts to the **Windows native theme** (Light/Dark mode, DWM accent color, system colors/fonts, and live updates on `WM_SYSCOLORCHANGE` / `WM_SETTINGCHANGE`).
+  - Manages the **4 native Windows Virtual Desktops** (`Win + Ctrl + Left/Right` synced with the active virtual desktop).
+- **Normal Window Behavior**
+  - Borderless window (`WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU`) without `WS_EX_TOOLWINDOW`, handled as a normal minimizable window by bbLean and the Windows taskbar.
+  - Built-in minimize button on the left handle (`SW_MINIMIZE`) and draggable side handles with window position persistence in `bbFrontPanel.ini`.
+- **CDE Front Panel Layout & Subpanels**
+  - Analog + digital clock and clickable date widget with an interactive monthly calendar popup.
+  - 6 main icon slots (2 left + 4 right), each with an upper toggle tab that opens a vertical **Subpanel** featuring an **Install Icon** drop zone, item launching, promotion to the main slot, and removal.
+  - Central **Switch** block with Lock (`LockWorkStation`), activity LED indicator, 2×2 workspace grid, and Exit button.
+- **Hybrid Windows + WSLg Drag & Drop**
+  - Supports dragging and dropping `.exe` binaries, `.lnk` shortcuts (including WSLg Linux Start Menu shortcuts), and files/scripts under `\\wsl.localhost\...` (automatically launched via `wsl.exe`).
+  - Extracts real program icons and saves all configuration to `bbFrontPanel.ini`.
+
+---
+
+## Downloading `bbFrontPanel.exe`
+
+You do not need a local compiler to use **bbFrontPanel**. Every push to `main`/`master` and every version tag (`v*`) automatically builds a standalone, statically linked `bbFrontPanel.exe` via **GitHub Actions**:
+
+1. Open the **Actions** tab in this repository.
+2. Select the latest **Build bbFrontPanel (Windows x64)** workflow run.
+3. Download the **`bbFrontPanel-win64`** artifact (or grab the release binary directly from **Releases** for tagged versions).
+
+To trigger an automated GitHub Release:
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+---
+
+## Building from Source
+
+With **MinGW-w64**:
+```bash
+make
+```
+Or manually:
+```bash
+x86_64-w64-mingw32-windres bbFrontPanel.rc -O coff -o bbFrontPanel.res
+x86_64-w64-mingw32-g++ -O2 -Wall -Wextra -std=c++17 -DUNICODE -D_UNICODE bbFrontPanel.cpp bbFrontPanel.res -o bbFrontPanel.exe -mwindows -static -static-libgcc -static-libstdc++ -lgdi32 -lshell32 -lpsapi -lcomdlg32
+```
+
+With **MSVC x64** (Developer Command Prompt):
+```bat
+rc bbFrontPanel.rc
+cl /O2 /EHsc /std:c++17 /DUNICODE /D_UNICODE bbFrontPanel.cpp bbFrontPanel.res /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib psapi.lib comdlg32.lib
+```
+
+---
+
+## Scope & Maintenance
+
+*bbFrontPanel* is a personal "scratch your own itch" project built primarily for my own daily use on older hardware, and the current release already covers everything I need. I'm sharing it under GPLv3 in the hope that others find it useful too.
+
+You are very welcome to share feedback, report bugs, or fork the repository to adapt it to your own workflow — just keep in mind that future updates and fixes will mainly follow my own day-to-day needs and available time rather than a public feature roadmap.
+
+---
+
+## License
+
+*Built with the assistance of AI.*
+
+This project is licensed under the **GNU General Public License v3.0 (GPLv3)** — see the [LICENSE](LICENSE) file for details.
