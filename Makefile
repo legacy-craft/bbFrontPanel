@@ -1,5 +1,5 @@
-CXX      ?= x86_64-w64-mingw32-g++
-WINDRES  ?= x86_64-w64-mingw32-windres
+CXX       = x86_64-w64-mingw32-g++
+WINDRES   = x86_64-w64-mingw32-windres
 CXXFLAGS ?= -O2 -Wall -Wextra -std=c++17 -DUNICODE -D_UNICODE
 LDFLAGS  ?= -mwindows -static -static-libgcc -static-libstdc++ -lgdi32 -lshell32 -lpsapi -lcomdlg32
 
