@@ -70,28 +70,52 @@ static constexpr WPARAM BBWS_SWITCHTODESK  = 4;
 // Context menu command IDs
 enum {
     IDM_RELOAD_THEME = 1001,
-    IDM_ADD_PROGRAM,
+    IDM_ADD_ICON_LEFT,
+    IDM_ADD_ICON_RIGHT,
     IDM_MINIMIZE_PANEL,
     IDM_RESET_POS,
     IDM_EXIT_PANEL,
+
+    // Main panel slot context menu (Solaris CDE fppopcon)
+    IDM_SLOT_TOGGLE_SUBPANEL = 1101,
+    IDM_SLOT_MOVE_LEFT,
+    IDM_SLOT_MOVE_RIGHT,
+    IDM_SLOT_ADD_ICON,
+    IDM_SLOT_DELETE_ICON,
+    IDM_SLOT_SET_PROGRAM,
+    IDM_SLOT_RENAME,
+    IDM_SLOT_CLEAR_ICON,
+
+    // Workspace button & Switch Position 3 context menu (Solaris CDE fppopwk1 / fpswitcon)
+    IDM_WS_RENAME = 1201,
+    IDM_SWITCH3_SET,
+    IDM_SWITCH3_RENAME,
+    IDM_SWITCH3_CLEAR,
+
+    // Subpanel item context menu (Solaris CDE sp.menu / fpcopymain)
     IDM_SUB_PROMOTE = 2001,
+    IDM_SUB_RENAME,
+    IDM_SUB_MOVE_UP,
+    IDM_SUB_MOVE_DOWN,
     IDM_SUB_REMOVE
 };
 
 // Timer IDs
 enum {
-    TIMER_CLOCK    = 1,
-    TIMER_ACTIVITY = 2,
-    TIMER_BB_CHECK = 3
+    TIMER_CLOCK      = 1,
+    TIMER_ACTIVITY   = 2,
+    TIMER_BB_CHECK   = 3
 };
 
-// Layout geometry (Solaris CDE Front Panel structure)
-static constexpr int PANEL_WIDTH        = 756;
+// Layout geometry (Solaris 7 CDE Front Panel structure: variable left/right slots)
 static constexpr int PANEL_HEIGHT       = 86;
 static constexpr int HANDLE_WIDTH       = 16;
-static constexpr int SLOT_COUNT         = 6; // 2 in Left Block + 4 in Right Block
-static constexpr int SUBPANEL_WIDTH     = 232;
-static constexpr int SUBPANEL_INSTALL_H = 40;
+static constexpr int SLOT_WIDTH         = 58;
+static constexpr int SLOT_GAP           = 4;
+static constexpr int MAX_SLOTS_PER_SIDE = 12;
+static constexpr int SUBPANEL_WIDTH     = 236;
+static constexpr int SUBPANEL_TITLE_H   = 22;
+static constexpr int SUBPANEL_INSTALL_H = 42;
 static constexpr int SUBPANEL_ITEM_H    = 44;
 
 // ---------------------------------------------------------------------------
@@ -106,6 +130,7 @@ struct LaunchItem {
 
 struct MainSlot {
     LaunchItem primary;
+    bool hasSubpanel = true;
     std::vector<LaunchItem> subItems;
     RECT arrowRect{};
     RECT iconRect{};
@@ -147,27 +172,27 @@ enum class HitZone {
     None = 0,
     LeftHandle,
     RightHandle,
+    WinMenuBtn,
     MinimizeBtn,
     ClockWidget,
     CalendarWidget,
     LockBtn,
+    SwitchBlank,
     ExitBtn,
-    WsBtn0,
-    WsBtn1,
-    WsBtn2,
-    WsBtn3,
-    SlotIcon0,
-    SlotIcon1,
-    SlotIcon2,
-    SlotIcon3,
-    SlotIcon4,
-    SlotIcon5,
-    SlotArrow0,
-    SlotArrow1,
-    SlotArrow2,
-    SlotArrow3,
-    SlotArrow4,
-    SlotArrow5
+    WsBtn,
+    SlotIcon,
+    SlotArrow
+};
+
+struct HitTarget {
+    HitZone zone = HitZone::None;
+    int side = 0;   // 0 = left, 1 = right
+    int index = -1; // slot index or workspace index
+
+    bool operator==(const HitTarget& o) const {
+        return zone == o.zone && side == o.side && index == o.index;
+    }
+    bool operator!=(const HitTarget& o) const { return !(*this == o); }
 };
 
 // Cross-process DesktopInfo mirror (compatible with 64-bit bbLean BBApi.h)
@@ -180,6 +205,7 @@ struct BBDesktopInfo64 {
 };
 
 struct AppState {
+    HINSTANCE hInst = nullptr;
     HWND hwndMain = nullptr;
     HWND hwndSub = nullptr;
     HWND hwndCal = nullptr;
@@ -192,25 +218,38 @@ struct AppState {
 
     int posX = -1;
     int posY = -1;
+    int panelWidth = 862;
     int activeWorkspace = 0; // 0..3
     std::wstring wsNames[4] = { L"One", L"Two", L"Three", L"Four" };
+    std::wstring customWsNames[4] = { L"One", L"Two", L"Three", L"Four" };
 
-    MainSlot slots[SLOT_COUNT];
-    int openSubpanelIndex = -1;
+    std::vector<MainSlot> leftSlots;
+    std::vector<MainSlot> rightSlots;
+    LaunchItem switchPos3; // Optional custom control for Switch Position 3 (Blank by default)
+
+    int openSubSide = -1;  // 0 = left, 1 = right, -1 = closed
+    int openSubIndex = -1;
+    int subContextSide = -1;
     int subContextSlot = -1;
     int subContextItem = -1;
-    int subHoverItem = -2; // -1 = Install Icon, >=0 = item index
+    int subHoverItem = -2; // -3 = close [-], -1 = Install Icon, >=0 = item index
 
-    HitZone hoverZone = HitZone::None;
-    HitZone pressedZone = HitZone::None;
+    int ctxSlotSide = -1;
+    int ctxSlotIndex = -1;
+    int ctxWsIndex = -1;
+
+    HitTarget hoverTarget{};
+    HitTarget pressedTarget{};
     bool trackingMouse = false;
     bool activityBusy = false;
 
+    RECT winMenuBtnRect{};
     RECT minBtnRect{};
     RECT clockRect{};
     RECT calendarRect{};
     RECT switchRect{};
     RECT lockRect{};
+    RECT switchBlankRect{};
     RECT activityRect{};
     RECT exitRect{};
     RECT wsRects[4]{};
@@ -889,10 +928,9 @@ static void RefreshTheme(AppState* app) {
             next = bbTheme;
         }
     } else {
-        app->wsNames[0] = L"One";
-        app->wsNames[1] = L"Two";
-        app->wsNames[2] = L"Three";
-        app->wsNames[3] = L"Four";
+        for (int i = 0; i < 4; ++i) {
+            app->wsNames[i] = app->customWsNames[i];
+        }
     }
     app->theme = next;
     RebuildFonts(app);
@@ -946,12 +984,34 @@ static HICON LoadScaledIcon(const std::wstring& path, int desiredSize) {
     return nullptr;
 }
 
-static void PopulateItemIcons(LaunchItem& item) {
+static void FreeLaunchItemIcons(LaunchItem& item) {
     if (item.hIcon48) { DestroyIcon(item.hIcon48); item.hIcon48 = nullptr; }
     if (item.hIcon32) { DestroyIcon(item.hIcon32); item.hIcon32 = nullptr; }
+}
+
+static void FreeSlotIcons(MainSlot& slot) {
+    FreeLaunchItemIcons(slot.primary);
+    for (auto& sub : slot.subItems) {
+        FreeLaunchItemIcons(sub);
+    }
+}
+
+static void PopulateItemIcons(LaunchItem& item) {
+    FreeLaunchItemIcons(item);
     item.hIcon48 = LoadScaledIcon(item.path, 48);
     item.hIcon32 = LoadScaledIcon(item.path, 32);
 }
+
+static MainSlot* GetSlotPtr(AppState* app, int side, int index) {
+    if (!app) return nullptr;
+    auto& vec = (side == 0) ? app->leftSlots : app->rightSlots;
+    if (index < 0 || index >= static_cast<int>(vec.size())) return nullptr;
+    return &vec[static_cast<size_t>(index)];
+}
+
+static void CloseSubpanel(AppState* app);
+static void RepositionAndShowSubpanel(AppState* app, int side, int slotIdx);
+static void ComputeLayout(AppState* app);
 
 static std::wstring DeriveLabelFromPath(const std::wstring& path) {
     std::wstring clean = path;
@@ -1031,21 +1091,70 @@ static void LoadDefaultsIfEmpty(AppState* app) {
     GetWindowsDirectoryW(winDir, MAX_PATH);
     GetSystemDirectoryW(sysDir, MAX_PATH);
 
-    struct DefEntry { const wchar_t* label; std::wstring path; };
-    DefEntry defs[SLOT_COUNT] = {
-        { L"Files",    std::wstring(winDir) + L"\\explorer.exe" },
-        { L"Notepad",  std::wstring(sysDir) + L"\\notepad.exe" },
-        { L"Terminal", std::wstring(sysDir) + L"\\cmd.exe" },
-        { L"Calc",     std::wstring(sysDir) + L"\\calc.exe" },
-        { L"Control",  std::wstring(sysDir) + L"\\control.exe" },
-        { L"Shell",    std::wstring(sysDir) + L"\\WindowsPowerShell\\v1.0\\powershell.exe" }
-    };
+    app->leftSlots.clear();
+    app->rightSlots.clear();
 
-    for (int i = 0; i < SLOT_COUNT; ++i) {
-        if (app->slots[i].primary.path.empty()) {
-            app->slots[i].primary.label = defs[i].label;
-            app->slots[i].primary.path = defs[i].path;
-            PopulateItemIcons(app->slots[i].primary);
+    // Original Solaris 7 CDE defaults: 3 left slots + 5 right slots
+    app->leftSlots.resize(3);
+    app->rightSlots.resize(5);
+
+    app->leftSlots[0].primary.label = L"Files";
+    app->leftSlots[0].primary.path = std::wstring(winDir) + L"\\explorer.exe";
+    PopulateItemIcons(app->leftSlots[0].primary);
+
+    app->leftSlots[1].primary.label = L"Notepad";
+    app->leftSlots[1].primary.path = std::wstring(sysDir) + L"\\notepad.exe";
+    PopulateItemIcons(app->leftSlots[1].primary);
+}
+
+static void SaveSlotIniSection(const wchar_t* ini, const wchar_t* sec, const MainSlot& slot) {
+    wchar_t buf[64]{};
+    WritePrivateProfileStringW(sec, nullptr, nullptr, ini);
+
+    WritePrivateProfileStringW(sec, L"Label", slot.primary.label.c_str(), ini);
+    WritePrivateProfileStringW(sec, L"Path", slot.primary.path.c_str(), ini);
+    WritePrivateProfileStringW(sec, L"HasSubpanel", slot.hasSubpanel ? L"1" : L"0", ini);
+
+    int count = static_cast<int>(slot.subItems.size());
+    _snwprintf(buf, 64, L"%d", count);
+    WritePrivateProfileStringW(sec, L"SubCount", buf, ini);
+
+    for (int j = 0; j < count; ++j) {
+        wchar_t kLabel[32]{}, kPath[32]{};
+        _snwprintf(kLabel, 32, L"Sub%d_Label", j);
+        _snwprintf(kPath, 32, L"Sub%d_Path", j);
+        WritePrivateProfileStringW(sec, kLabel, slot.subItems[j].label.c_str(), ini);
+        WritePrivateProfileStringW(sec, kPath, slot.subItems[j].path.c_str(), ini);
+    }
+}
+
+static void LoadSlotIniSection(const wchar_t* ini, const wchar_t* sec, MainSlot& slot) {
+    wchar_t strBuf[2048]{};
+    GetPrivateProfileStringW(sec, L"Label", L"", strBuf, 2048, ini);
+    slot.primary.label = strBuf;
+    GetPrivateProfileStringW(sec, L"Path", L"", strBuf, 2048, ini);
+    slot.primary.path = strBuf;
+    slot.hasSubpanel = (GetPrivateProfileIntW(sec, L"HasSubpanel", 1, ini) != 0);
+    if (!slot.primary.path.empty()) {
+        PopulateItemIcons(slot.primary);
+    }
+
+    int count = GetPrivateProfileIntW(sec, L"SubCount", 0, ini);
+    slot.subItems.clear();
+    for (int j = 0; j < count && j < 32; ++j) {
+        wchar_t kLabel[32]{}, kPath[32]{};
+        _snwprintf(kLabel, 32, L"Sub%d_Label", j);
+        _snwprintf(kPath, 32, L"Sub%d_Path", j);
+
+        LaunchItem sub{};
+        GetPrivateProfileStringW(sec, kLabel, L"", strBuf, 2048, ini);
+        sub.label = strBuf;
+        GetPrivateProfileStringW(sec, kPath, L"", strBuf, 2048, ini);
+        sub.path = strBuf;
+        if (!sub.path.empty()) {
+            if (sub.label.empty()) sub.label = DeriveLabelFromPath(sub.path);
+            PopulateItemIcons(sub);
+            slot.subItems.push_back(sub);
         }
     }
 }
@@ -1060,26 +1169,28 @@ static void SaveConfig(AppState* app) {
     WritePrivateProfileStringW(L"Window", L"PosY", buf, ini);
     _snwprintf(buf, 64, L"%d", app->activeWorkspace);
     WritePrivateProfileStringW(L"Window", L"ActiveWorkspace", buf, ini);
+    _snwprintf(buf, 64, L"%d", static_cast<int>(app->leftSlots.size()));
+    WritePrivateProfileStringW(L"Window", L"LeftCount", buf, ini);
+    _snwprintf(buf, 64, L"%d", static_cast<int>(app->rightSlots.size()));
+    WritePrivateProfileStringW(L"Window", L"RightCount", buf, ini);
 
-    for (int s = 0; s < SLOT_COUNT; ++s) {
+    for (int i = 0; i < 4; ++i) {
+        wchar_t key[32]{};
+        _snwprintf(key, 32, L"WsName%d", i);
+        WritePrivateProfileStringW(L"Window", key, app->customWsNames[i].c_str(), ini);
+    }
+    WritePrivateProfileStringW(L"Window", L"SwitchPos3_Label", app->switchPos3.label.c_str(), ini);
+    WritePrivateProfileStringW(L"Window", L"SwitchPos3_Path", app->switchPos3.path.c_str(), ini);
+
+    for (size_t s = 0; s < app->leftSlots.size(); ++s) {
         wchar_t sec[32]{};
-        _snwprintf(sec, 32, L"Slot%d", s);
-        WritePrivateProfileStringW(sec, nullptr, nullptr, ini);
-
-        WritePrivateProfileStringW(sec, L"Label", app->slots[s].primary.label.c_str(), ini);
-        WritePrivateProfileStringW(sec, L"Path", app->slots[s].primary.path.c_str(), ini);
-
-        int count = static_cast<int>(app->slots[s].subItems.size());
-        _snwprintf(buf, 64, L"%d", count);
-        WritePrivateProfileStringW(sec, L"SubCount", buf, ini);
-
-        for (int j = 0; j < count; ++j) {
-            wchar_t kLabel[32]{}, kPath[32]{};
-            _snwprintf(kLabel, 32, L"Sub%d_Label", j);
-            _snwprintf(kPath, 32, L"Sub%d_Path", j);
-            WritePrivateProfileStringW(sec, kLabel, app->slots[s].subItems[j].label.c_str(), ini);
-            WritePrivateProfileStringW(sec, kPath, app->slots[s].subItems[j].path.c_str(), ini);
-        }
+        _snwprintf(sec, 32, L"LeftSlot%d", static_cast<int>(s));
+        SaveSlotIniSection(ini, sec, app->leftSlots[s]);
+    }
+    for (size_t s = 0; s < app->rightSlots.size(); ++s) {
+        wchar_t sec[32]{};
+        _snwprintf(sec, 32, L"RightSlot%d", static_cast<int>(s));
+        SaveSlotIniSection(ini, sec, app->rightSlots[s]);
     }
 }
 
@@ -1094,41 +1205,60 @@ static void LoadConfig(AppState* app) {
         app->activeWorkspace = std::max(0, std::min(3, static_cast<int>(
             GetPrivateProfileIntW(L"Window", L"ActiveWorkspace", 0, ini))));
 
-        wchar_t strBuf[2048]{};
-        for (int s = 0; s < SLOT_COUNT; ++s) {
-            wchar_t sec[32]{};
-            _snwprintf(sec, 32, L"Slot%d", s);
+        wchar_t wsBuf[128]{};
+        static const wchar_t* defWs[4] = { L"One", L"Two", L"Three", L"Four" };
+        for (int i = 0; i < 4; ++i) {
+            wchar_t key[32]{};
+            _snwprintf(key, 32, L"WsName%d", i);
+            GetPrivateProfileStringW(L"Window", key, defWs[i], wsBuf, 128, ini);
+            app->customWsNames[i] = (wsBuf[0] != L'\0') ? wsBuf : defWs[i];
+            app->wsNames[i] = app->customWsNames[i];
+        }
 
-            GetPrivateProfileStringW(sec, L"Label", L"", strBuf, 2048, ini);
-            app->slots[s].primary.label = strBuf;
-            GetPrivateProfileStringW(sec, L"Path", L"", strBuf, 2048, ini);
-            app->slots[s].primary.path = strBuf;
-            if (!app->slots[s].primary.path.empty()) {
-                PopulateItemIcons(app->slots[s].primary);
+        wchar_t spBuf[2048]{};
+        GetPrivateProfileStringW(L"Window", L"SwitchPos3_Label", L"", spBuf, 2048, ini);
+        app->switchPos3.label = spBuf;
+        GetPrivateProfileStringW(L"Window", L"SwitchPos3_Path", L"", spBuf, 2048, ini);
+        app->switchPos3.path = spBuf;
+        if (!app->switchPos3.path.empty()) {
+            if (app->switchPos3.label.empty()) app->switchPos3.label = DeriveLabelFromPath(app->switchPos3.path);
+            PopulateItemIcons(app->switchPos3);
+        }
+
+        int leftCount = GetPrivateProfileIntW(L"Window", L"LeftCount", -1, ini);
+        int rightCount = GetPrivateProfileIntW(L"Window", L"RightCount", -1, ini);
+
+        if (leftCount >= 0 && rightCount >= 0) {
+            leftCount = std::min(MAX_SLOTS_PER_SIDE, leftCount);
+            rightCount = std::min(MAX_SLOTS_PER_SIDE, rightCount);
+            app->leftSlots.resize(static_cast<size_t>(leftCount));
+            app->rightSlots.resize(static_cast<size_t>(rightCount));
+            for (int s = 0; s < leftCount; ++s) {
+                wchar_t sec[32]{};
+                _snwprintf(sec, 32, L"LeftSlot%d", s);
+                LoadSlotIniSection(ini, sec, app->leftSlots[static_cast<size_t>(s)]);
             }
-
-            int count = GetPrivateProfileIntW(sec, L"SubCount", 0, ini);
-            app->slots[s].subItems.clear();
-            for (int j = 0; j < count && j < 32; ++j) {
-                wchar_t kLabel[32]{}, kPath[32]{};
-                _snwprintf(kLabel, 32, L"Sub%d_Label", j);
-                _snwprintf(kPath, 32, L"Sub%d_Path", j);
-
-                LaunchItem sub{};
-                GetPrivateProfileStringW(sec, kLabel, L"", strBuf, 2048, ini);
-                sub.label = strBuf;
-                GetPrivateProfileStringW(sec, kPath, L"", strBuf, 2048, ini);
-                sub.path = strBuf;
-                if (!sub.path.empty()) {
-                    if (sub.label.empty()) sub.label = DeriveLabelFromPath(sub.path);
-                    PopulateItemIcons(sub);
-                    app->slots[s].subItems.push_back(sub);
-                }
+            for (int s = 0; s < rightCount; ++s) {
+                wchar_t sec[32]{};
+                _snwprintf(sec, 32, L"RightSlot%d", s);
+                LoadSlotIniSection(ini, sec, app->rightSlots[static_cast<size_t>(s)]);
+            }
+        } else {
+            // Backward compatibility with legacy Slot0..Slot7 INI files
+            app->leftSlots.resize(3);
+            app->rightSlots.resize(5);
+            for (int s = 0; s < 3; ++s) {
+                wchar_t sec[32]{};
+                _snwprintf(sec, 32, L"Slot%d", s);
+                LoadSlotIniSection(ini, sec, app->leftSlots[static_cast<size_t>(s)]);
+            }
+            for (int s = 0; s < 5; ++s) {
+                wchar_t sec[32]{};
+                _snwprintf(sec, 32, L"Slot%d", s + 3);
+                LoadSlotIniSection(ini, sec, app->rightSlots[static_cast<size_t>(s)]);
             }
         }
-    }
-
-    if (!exists) {
+    } else {
         LoadDefaultsIfEmpty(app);
         SaveConfig(app);
     }
@@ -1285,38 +1415,38 @@ static void ComputeLayout(AppState* app) {
     const int topY = 5;
     const int widgetH = PANEL_HEIGHT - 10;
 
-    app->minBtnRect = { 3, 6, HANDLE_WIDTH - 3, 6 + (HANDLE_WIDTH - 6) };
+    app->winMenuBtnRect = { 3, 6, HANDLE_WIDTH - 3, 6 + (HANDLE_WIDTH - 6) };
 
     int x = HANDLE_WIDTH + 4;
 
-    app->clockRect = { x, topY, x + 66, topY + widgetH };
-    x += 66 + 4;
+    app->clockRect = { x, topY, x + 64, topY + widgetH };
+    x += 64 + 4;
 
-    app->calendarRect = { x, topY, x + 56, topY + widgetH };
-    x += 56 + 4;
+    app->calendarRect = { x, topY, x + 54, topY + widgetH };
+    x += 54 + 4;
 
     const int arrowH = 14;
-    const int slotW = 60;
     const int iconBoxY = topY + arrowH + 2;
     const int iconBoxH = widgetH - arrowH - 2;
 
-    for (int i = 0; i < 2; ++i) {
-        app->slots[i].arrowRect = { x, topY, x + slotW, topY + arrowH };
-        app->slots[i].iconRect  = { x, iconBoxY, x + slotW, iconBoxY + iconBoxH };
-        x += slotW + 4;
+    for (auto& slot : app->leftSlots) {
+        slot.arrowRect = { x, topY, x + SLOT_WIDTH, topY + arrowH };
+        slot.iconRect  = { x, iconBoxY, x + SLOT_WIDTH, iconBoxY + iconBoxH };
+        x += SLOT_WIDTH + SLOT_GAP;
     }
 
     x += 2;
 
-    const int switchW = 198;
+    const int switchW = 196;
     app->switchRect = { x, topY, x + switchW, topY + widgetH };
     {
         int sx = x + 6;
         int sy = topY + 6;
-        app->lockRect     = { sx, sy, sx + 28, sy + 30 };
-        app->activityRect = { sx, sy + 36, sx + 28, sy + 64 };
+        // Position 1 (top-left): Lock; Position 3 (bottom-left): Blank / customizable (fpswitcon)
+        app->lockRect        = { sx, sy, sx + 26, sy + 30 };
+        app->switchBlankRect = { sx, sy + 36, sx + 26, sy + 64 };
 
-        int wx = sx + 34;
+        int wx = sx + 32;
         int wsW = 58;
         int wsH = 30;
         app->wsRects[0] = { wx, sy, wx + wsW, sy + wsH };
@@ -1324,15 +1454,46 @@ static void ComputeLayout(AppState* app) {
         app->wsRects[2] = { wx, sy + wsH + 4, wx + wsW, sy + wsH * 2 + 4 };
         app->wsRects[3] = { wx + wsW + 4, sy + wsH + 4, wx + wsW * 2 + 4, sy + wsH * 2 + 4 };
 
+        // Top-right: Busy/Activity LED; Bottom-right: EXIT (matching Solaris CDE fpwkbutton)
         int ex = wx + wsW * 2 + 10;
-        app->exitRect = { ex, sy, ex + 28, sy + 30 };
+        app->activityRect = { ex, sy, ex + 26, sy + 30 };
+        app->exitRect     = { ex, sy + 36, ex + 26, sy + 64 };
     }
     x += switchW + 6;
 
-    for (int i = 2; i < SLOT_COUNT; ++i) {
-        app->slots[i].arrowRect = { x, topY, x + slotW, topY + arrowH };
-        app->slots[i].iconRect  = { x, iconBoxY, x + slotW, iconBoxY + iconBoxH };
-        x += slotW + 4;
+    for (auto& slot : app->rightSlots) {
+        slot.arrowRect = { x, topY, x + SLOT_WIDTH, topY + arrowH };
+        slot.iconRect  = { x, iconBoxY, x + SLOT_WIDTH, iconBoxY + iconBoxH };
+        x += SLOT_WIDTH + SLOT_GAP;
+    }
+
+    app->panelWidth = x + HANDLE_WIDTH;
+    app->minBtnRect = {
+        app->panelWidth - HANDLE_WIDTH + 3, 6,
+        app->panelWidth - 3, 6 + (HANDLE_WIDTH - 6)
+    };
+}
+
+static void RelayoutAndResizePanel(AppState* app) {
+    ComputeLayout(app);
+    if (!app->hwndMain) return;
+
+    int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    if (vW >= app->panelWidth && app->posX + app->panelWidth > vLeft + vW) {
+        app->posX = vLeft + vW - app->panelWidth;
+    }
+    if (app->posX < vLeft) app->posX = vLeft;
+
+    SetWindowPos(app->hwndMain, nullptr, app->posX, app->posY,
+                 app->panelWidth, PANEL_HEIGHT, SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(app->hwndMain, nullptr, FALSE);
+    if (app->openSubSide >= 0 && app->openSubIndex >= 0) {
+        if (GetSlotPtr(app, app->openSubSide, app->openSubIndex)) {
+            RepositionAndShowSubpanel(app, app->openSubSide, app->openSubIndex);
+        } else {
+            CloseSubpanel(app);
+        }
     }
 }
 
@@ -1365,27 +1526,35 @@ static void DrawHandle(HDC hdc, AppState* app, const RECT& rc, bool isLeft) {
     const ThemePalette& th = app->theme;
     DrawStyledSurface(hdc, rc, th.panel, th.borderColor, false, true);
 
+    const RECT& btnRc = isLeft ? app->winMenuBtnRect : app->minBtnRect;
+    HitZone btnZone = isLeft ? HitZone::WinMenuBtn : HitZone::MinimizeBtn;
+    bool btnPressed = (app->pressedTarget.zone == btnZone);
+    DrawStyledSurface(hdc, btnRc, btnPressed ? th.buttonPressed : th.button,
+                      th.borderColor, btnPressed, true);
+
+    if (isLeft) {
+        // Window menu [-] bar icon (Solaris CDE fpmove)
+        int midY = (btnRc.top + btnRc.bottom) / 2;
+        RECT bar = { btnRc.left + 2, midY - 1, btnRc.right - 2, midY + 1 };
+        FillSolidRect(hdc, bar, th.panelText);
+    } else {
+        // Minimize [.] square icon (Solaris CDE fpmin)
+        int cx = (btnRc.left + btnRc.right) / 2;
+        int cy = (btnRc.top + btnRc.bottom) / 2;
+        RECT dot = { cx - 2, cy - 2, cx + 2, cy + 2 };
+        FillSolidRect(hdc, dot, th.panelText);
+    }
+
     COLORREF grip = MixColor(th.panel.color, th.panelText, 0.28);
     HPEN gripPen = CreatePen(PS_SOLID, 1, grip);
     HGDIOBJ oldPen = SelectObject(hdc, gripPen);
-    int startY = isLeft ? (app->minBtnRect.bottom + 8) : 10;
-    for (int y = startY; y < rc.bottom - 10; y += 6) {
-        MoveToEx(hdc, rc.left + 4, y, nullptr);
-        LineTo(hdc, rc.right - 4, y);
+    int startY = btnRc.bottom + 6;
+    for (int y = startY; y < rc.bottom - 8; y += 5) {
+        MoveToEx(hdc, rc.left + 3, y, nullptr);
+        LineTo(hdc, rc.right - 3, y);
     }
     SelectObject(hdc, oldPen);
     DeleteObject(gripPen);
-
-    if (isLeft) {
-        bool minPressed = (app->pressedZone == HitZone::MinimizeBtn);
-        DrawStyledSurface(hdc, app->minBtnRect, minPressed ? th.buttonPressed : th.button,
-                          th.borderColor, minPressed, true);
-        RECT dot = {
-            app->minBtnRect.left + 3, app->minBtnRect.top + 3,
-            app->minBtnRect.right - 3, app->minBtnRect.bottom - 3
-        };
-        DrawBorderRect(hdc, dot, th.panelText);
-    }
 }
 
 static void DrawClockWidget(HDC hdc, AppState* app) {
@@ -1463,18 +1632,18 @@ static void DrawClockWidget(HDC hdc, AppState* app) {
 static void DrawCalendarWidget(HDC hdc, AppState* app) {
     const ThemePalette& th = app->theme;
     const RECT& rc = app->calendarRect;
-    bool pressed = (app->pressedZone == HitZone::CalendarWidget);
+    bool pressed = (app->pressedTarget.zone == HitZone::CalendarWidget);
     DrawStyledSurface(hdc, rc, pressed ? th.buttonPressed : th.button, th.borderColor, pressed, true);
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
 
     static const wchar_t* months[12] = {
-        L"GEN", L"FEB", L"MAR", L"APR", L"MAG", L"GIU",
-        L"LUG", L"AGO", L"SET", L"OTT", L"NOV", L"DIC"
+        L"JAN", L"FEB", L"MAR", L"APR", L"MAY", L"JUN",
+        L"JUL", L"AUG", L"SEP", L"OCT", L"NOV", L"DEC"
     };
     static const wchar_t* days[7] = {
-        L"Dom", L"Lun", L"Mar", L"Mer", L"Gio", L"Ven", L"Sab"
+        L"Sun", L"Mon", L"Tue", L"Wed", L"Thu", L"Fri", L"Sat"
     };
 
     RECT page = { rc.left + 5, rc.top + 5, rc.right - 5, rc.bottom - 5 };
@@ -1519,51 +1688,49 @@ static void DrawLockIcon(HDC hdc, const RECT& rc, COLORREF fg) {
     DeleteObject(br);
 }
 
-static void DrawExitIcon(HDC hdc, const RECT& rc, COLORREF fg) {
-    int cx = (rc.left + rc.right) / 2;
-    int cy = (rc.top + rc.bottom) / 2;
-    HPEN pen = CreatePen(PS_SOLID, 2, fg);
-    HGDIOBJ oldPen = SelectObject(hdc, pen);
-    HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    MoveToEx(hdc, cx + 2, cy - 7, nullptr);
-    LineTo(hdc, cx - 6, cy - 7);
-    LineTo(hdc, cx - 6, cy + 7);
-    LineTo(hdc, cx + 2, cy + 7);
-
-    MoveToEx(hdc, cx - 2, cy, nullptr);
-    LineTo(hdc, cx + 7, cy);
-    MoveToEx(hdc, cx + 4, cy - 3, nullptr);
-    LineTo(hdc, cx + 7, cy);
-    LineTo(hdc, cx + 4, cy + 3);
-
-    SelectObject(hdc, oldBr);
-    SelectObject(hdc, oldPen);
-    DeleteObject(pen);
-}
-
 static void DrawSwitchBlock(HDC hdc, AppState* app) {
     const ThemePalette& th = app->theme;
     DrawStyledSurface(hdc, app->switchRect, th.well, th.borderColor, false, true);
 
-    bool lockPressed = (app->pressedZone == HitZone::LockBtn);
+    bool lockPressed = (app->pressedTarget.zone == HitZone::LockBtn);
     DrawStyledSurface(hdc, app->lockRect, lockPressed ? th.buttonPressed : th.button,
                       th.borderColor, lockPressed, true);
     DrawLockIcon(hdc, app->lockRect, th.panelText);
 
-    DrawStyledSurface(hdc, app->activityRect, th.panel, th.borderColor, false, true);
-    RECT led = {
-        app->activityRect.left + 6, app->activityRect.top + 8,
-        app->activityRect.right - 6, app->activityRect.bottom - 8
-    };
-    FillSolidRect(hdc, led, app->activityBusy ? th.ledOn : th.ledOff);
-    DrawBorderRect(hdc, led, th.borderColor);
+    // Switch Position 3 (Blank by default, renders icon if user assigned a control per fpswitcon)
+    if (!app->switchPos3.path.empty()) {
+        bool spPressed = (app->pressedTarget.zone == HitZone::SwitchBlank);
+        DrawStyledSurface(hdc, app->switchBlankRect, spPressed ? th.buttonPressed : th.button,
+                          th.borderColor, spPressed, true);
+        if (app->switchPos3.hIcon32) {
+            int ix = app->switchBlankRect.left + (app->switchBlankRect.right - app->switchBlankRect.left - 20) / 2 + (spPressed ? 1 : 0);
+            int iy = app->switchBlankRect.top + (app->switchBlankRect.bottom - app->switchBlankRect.top - 20) / 2 + (spPressed ? 1 : 0);
+            DrawIconEx(hdc, ix, iy, app->switchPos3.hIcon32, 20, 20, 0, nullptr, DI_NORMAL);
+        }
+    }
+
+    // Circular Busy/Activity Light (top-right, matching Solaris CDE fpwkbutton)
+    {
+        int cx = (app->activityRect.left + app->activityRect.right) / 2;
+        int cy = (app->activityRect.top + app->activityRect.bottom) / 2;
+        int r = 9;
+        HBRUSH ledBr = CreateSolidBrush(app->activityBusy ? th.ledOn : th.ledOff);
+        HPEN ledPen = CreatePen(PS_SOLID, 1, th.borderColor);
+        HGDIOBJ oldBr = SelectObject(hdc, ledBr);
+        HGDIOBJ oldPen = SelectObject(hdc, ledPen);
+        Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldBr);
+        DeleteObject(ledPen);
+        DeleteObject(ledBr);
+    }
 
     SetBkMode(hdc, TRANSPARENT);
     SelectObject(hdc, app->hFontSmall);
     for (int i = 0; i < 4; ++i) {
-        HitZone z = static_cast<HitZone>(static_cast<int>(HitZone::WsBtn0) + i);
+        HitTarget wsTgt{ HitZone::WsBtn, 0, i };
         bool isActive = (app->activeWorkspace == i);
-        bool isPressed = (app->pressedZone == z);
+        bool isPressed = (app->pressedTarget == wsTgt);
         const SurfaceStyle& st = isActive ? th.activeWs : (isPressed ? th.buttonPressed : th.button);
         COLORREF fg = isActive ? th.activeWsText : th.panelText;
 
@@ -1575,30 +1742,40 @@ static void DrawSwitchBlock(HDC hdc, AppState* app) {
         DrawTextW(hdc, app->wsNames[i].c_str(), -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
-    bool exitPressed = (app->pressedZone == HitZone::ExitBtn);
+    bool exitPressed = (app->pressedTarget.zone == HitZone::ExitBtn);
     DrawStyledSurface(hdc, app->exitRect, exitPressed ? th.buttonPressed : th.button,
                       th.borderColor, exitPressed, true);
-    DrawExitIcon(hdc, app->exitRect, th.panelText);
+    RECT exRc = app->exitRect;
+    if (exitPressed) OffsetRect(&exRc, 1, 1);
+    SetTextColor(hdc, th.panelText);
+    SelectObject(hdc, app->hFontSmall);
+    DrawTextW(hdc, L"EXIT", -1, &exRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
-static void DrawIconSlot(HDC hdc, AppState* app, int index) {
+static void DrawIconSlot(HDC hdc, AppState* app, int side, int index) {
     const ThemePalette& th = app->theme;
-    const MainSlot& slot = app->slots[index];
+    const MainSlot* slotPtr = GetSlotPtr(app, side, index);
+    if (!slotPtr) return;
+    const MainSlot& slot = *slotPtr;
 
-    HitZone arrowZone = static_cast<HitZone>(static_cast<int>(HitZone::SlotArrow0) + index);
-    HitZone iconZone = static_cast<HitZone>(static_cast<int>(HitZone::SlotIcon0) + index);
+    HitTarget arrowTgt{ HitZone::SlotArrow, side, index };
+    HitTarget iconTgt{ HitZone::SlotIcon, side, index };
 
-    bool isSubOpen = (app->openSubpanelIndex == index);
-    bool arrowPressed = (app->pressedZone == arrowZone) || isSubOpen;
-    DrawStyledSurface(hdc, slot.arrowRect, arrowPressed ? th.buttonPressed : th.button,
-                      th.borderColor, arrowPressed, true);
+    if (slot.hasSubpanel) {
+        bool isSubOpen = (app->openSubSide == side && app->openSubIndex == index);
+        bool arrowPressed = (app->pressedTarget == arrowTgt) || isSubOpen;
+        DrawStyledSurface(hdc, slot.arrowRect, arrowPressed ? th.buttonPressed : th.button,
+                          th.borderColor, arrowPressed, true);
 
-    int acx = (slot.arrowRect.left + slot.arrowRect.right) / 2;
-    int acy = (slot.arrowRect.top + slot.arrowRect.bottom) / 2;
-    DrawTriangle(hdc, acx, acy, !isSubOpen, th.panelText);
+        int acx = (slot.arrowRect.left + slot.arrowRect.right) / 2;
+        int acy = (slot.arrowRect.top + slot.arrowRect.bottom) / 2;
+        DrawTriangle(hdc, acx, acy, !isSubOpen, th.panelText);
+    } else {
+        DrawStyledSurface(hdc, slot.arrowRect, th.panel, th.borderColor, false, true);
+    }
 
-    bool iconPressed = (app->pressedZone == iconZone);
-    bool iconHover = (app->hoverZone == iconZone);
+    bool iconPressed = (app->pressedTarget == iconTgt);
+    bool iconHover = (app->hoverTarget == iconTgt);
     SurfaceStyle st = iconPressed ? th.buttonPressed : th.button;
     if (iconHover && !iconPressed) {
         COLORREF target = ColorLuminance(st.color) > 128 ? RGB(255, 255, 255) : RGB(210, 220, 240);
@@ -1613,10 +1790,11 @@ static void DrawIconSlot(HDC hdc, AppState* app, int index) {
         DrawIconEx(hdc, ix, iy, slot.primary.hIcon48, 48, 48, 0, nullptr, DI_NORMAL);
     } else {
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, MixColor(th.panelText, th.button.color, 0.4));
+        SetTextColor(hdc, MixColor(th.panelText, th.button.color, 0.42));
         SelectObject(hdc, app->hFontSmall);
         RECT tr = slot.iconRect;
-        DrawTextW(hdc, L"Drop", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(hdc, slot.primary.label.empty() ? L"Drop" : slot.primary.label.c_str(),
+                  -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 }
 
@@ -1624,26 +1802,27 @@ static void PaintMainPanel(HWND hwnd, AppState* app) {
     PAINTSTRUCT ps{};
     HDC hdcScreen = BeginPaint(hwnd, &ps);
 
+    int pw = app->panelWidth;
     HDC hdc = CreateCompatibleDC(hdcScreen);
-    HBITMAP hbm = CreateCompatibleBitmap(hdcScreen, PANEL_WIDTH, PANEL_HEIGHT);
+    HBITMAP hbm = CreateCompatibleBitmap(hdcScreen, pw, PANEL_HEIGHT);
     HGDIOBJ oldBmp = SelectObject(hdc, hbm);
 
-    RECT full = { 0, 0, PANEL_WIDTH, PANEL_HEIGHT };
+    RECT full = { 0, 0, pw, PANEL_HEIGHT };
     DrawStyledSurface(hdc, full, app->theme.panel, app->theme.borderColor, false, true);
 
     RECT leftHandle = { 1, 1, HANDLE_WIDTH, PANEL_HEIGHT - 1 };
-    RECT rightHandle = { PANEL_WIDTH - HANDLE_WIDTH, 1, PANEL_WIDTH - 1, PANEL_HEIGHT - 1 };
+    RECT rightHandle = { pw - HANDLE_WIDTH, 1, pw - 1, PANEL_HEIGHT - 1 };
     DrawHandle(hdc, app, leftHandle, true);
     DrawHandle(hdc, app, rightHandle, false);
 
     DrawClockWidget(hdc, app);
     DrawCalendarWidget(hdc, app);
 
-    for (int i = 0; i < 2; ++i) DrawIconSlot(hdc, app, i);
+    for (size_t i = 0; i < app->leftSlots.size(); ++i) DrawIconSlot(hdc, app, 0, static_cast<int>(i));
     DrawSwitchBlock(hdc, app);
-    for (int i = 2; i < SLOT_COUNT; ++i) DrawIconSlot(hdc, app, i);
+    for (size_t i = 0; i < app->rightSlots.size(); ++i) DrawIconSlot(hdc, app, 1, static_cast<int>(i));
 
-    BitBlt(hdcScreen, 0, 0, PANEL_WIDTH, PANEL_HEIGHT, hdc, 0, 0, SRCCOPY);
+    BitBlt(hdcScreen, 0, 0, pw, PANEL_HEIGHT, hdc, 0, 0, SRCCOPY);
 
     SelectObject(hdc, oldBmp);
     DeleteObject(hbm);
@@ -1654,14 +1833,16 @@ static void PaintMainPanel(HWND hwnd, AppState* app) {
 // ---------------------------------------------------------------------------
 // Subpanel Popup Window
 // ---------------------------------------------------------------------------
-static void RepositionAndShowSubpanel(AppState* app, int slotIdx) {
-    if (slotIdx < 0 || slotIdx >= SLOT_COUNT) return;
-    app->openSubpanelIndex = slotIdx;
+static void RepositionAndShowSubpanel(AppState* app, int side, int slotIdx) {
+    MainSlot* slotPtr = GetSlotPtr(app, side, slotIdx);
+    if (!slotPtr || !slotPtr->hasSubpanel) return;
+    app->openSubSide = side;
+    app->openSubIndex = slotIdx;
     app->subHoverItem = -2;
 
-    const MainSlot& slot = app->slots[slotIdx];
+    const MainSlot& slot = *slotPtr;
     int itemCount = static_cast<int>(slot.subItems.size());
-    int subH = 8 + SUBPANEL_INSTALL_H + itemCount * (SUBPANEL_ITEM_H + 4) + 6;
+    int subH = SUBPANEL_TITLE_H + 6 + SUBPANEL_INSTALL_H + 6 + itemCount * (SUBPANEL_ITEM_H + 4) + 6;
 
     POINT pt{ slot.arrowRect.left, slot.arrowRect.top };
     ClientToScreen(app->hwndMain, &pt);
@@ -1688,8 +1869,9 @@ static void RepositionAndShowSubpanel(AppState* app, int slotIdx) {
 }
 
 static void CloseSubpanel(AppState* app) {
-    if (app->openSubpanelIndex != -1) {
-        app->openSubpanelIndex = -1;
+    if (app->openSubSide != -1 || app->openSubIndex != -1) {
+        app->openSubSide = -1;
+        app->openSubIndex = -1;
         if (app->hwndSub) ShowWindow(app->hwndSub, SW_HIDE);
         if (app->hwndMain) InvalidateRect(app->hwndMain, nullptr, FALSE);
     }
@@ -1711,42 +1893,49 @@ static void PaintSubpanel(HWND hwnd, AppState* app) {
     const ThemePalette& th = app->theme;
     DrawStyledSurface(hdc, rc, th.panel, th.borderColor, false, true);
 
-    RECT instRc = { 6, 6, w - 6, 6 + SUBPANEL_INSTALL_H };
+    const MainSlot* slotPtr = GetSlotPtr(app, app->openSubSide, app->openSubIndex);
+
+    // CDE Subpanel Title Bar ([-] button on left + subpanel name)
+    RECT titleBar = { 2, 2, w - 2, 2 + SUBPANEL_TITLE_H };
+    FillSolidRect(hdc, titleBar, th.calBannerBg);
+    DrawBorderRect(hdc, titleBar, th.borderColor);
+
+    RECT closeBtn = { 4, 4, 22, SUBPANEL_TITLE_H };
+    bool closeHover = (app->subHoverItem == -3);
+    DrawStyledSurface(hdc, closeBtn, closeHover ? th.buttonPressed : th.button, th.borderColor, false, true);
+    int midY = (closeBtn.top + closeBtn.bottom) / 2;
+    RECT dashBar = { closeBtn.left + 3, midY - 1, closeBtn.right - 3, midY + 1 };
+    FillSolidRect(hdc, dashBar, th.panelText);
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, th.calBannerText);
+    SelectObject(hdc, app->hFontBold);
+    RECT titleTextRc = { closeBtn.right + 4, titleBar.top, titleBar.right - 6, titleBar.bottom };
+    const wchar_t* titleStr = (slotPtr && !slotPtr->primary.label.empty()) ? slotPtr->primary.label.c_str() : L"Subpanel";
+    DrawTextW(hdc, titleStr, -1, &titleTextRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // Top cell: "Install Icon" drop zone
+    int instTop = titleBar.bottom + 4;
+    RECT instRc = { 6, instTop, w - 6, instTop + SUBPANEL_INSTALL_H };
     bool instHover = (app->subHoverItem == -1);
     SurfaceStyle instSt = th.well;
     if (instHover) {
         COLORREF target = ColorLuminance(instSt.color) > 128 ? RGB(255, 255, 255) : RGB(210, 220, 240);
-        instSt.color = MixColor(instSt.color, target, 0.14);
-        instSt.colorTo = MixColor(instSt.colorTo, target, 0.14);
+        instSt.color = MixColor(instSt.color, target, 0.16);
+        instSt.colorTo = MixColor(instSt.colorTo, target, 0.16);
     }
     DrawStyledSurface(hdc, instRc, instSt, th.borderColor, false, true);
 
-    RECT tgtIcon = { instRc.left + 8, instRc.top + 6, instRc.left + 36, instRc.bottom - 6 };
-    HPEN dashPen = CreatePen(PS_DOT, 1, th.panelText);
-    HGDIOBJ oldPen = SelectObject(hdc, dashPen);
-    HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    Rectangle(hdc, tgtIcon.left, tgtIcon.top, tgtIcon.right, tgtIcon.bottom);
-    SelectObject(hdc, oldBr);
-    SelectObject(hdc, oldPen);
-    DeleteObject(dashPen);
+    RECT tgtIcon = { instRc.left + 8, instRc.top + 7, instRc.left + 38, instRc.bottom - 7 };
+    DrawStyledSurface(hdc, tgtIcon, th.panel, th.borderColor, true, true);
 
-    int tcx = (tgtIcon.left + tgtIcon.right) / 2;
-    int tcy = (tgtIcon.top + tgtIcon.bottom) / 2;
-    HPEN plusPen = CreatePen(PS_SOLID, 2, th.panelText);
-    oldPen = SelectObject(hdc, plusPen);
-    MoveToEx(hdc, tcx - 5, tcy, nullptr); LineTo(hdc, tcx + 6, tcy);
-    MoveToEx(hdc, tcx, tcy - 5, nullptr); LineTo(hdc, tcx, tcy + 6);
-    SelectObject(hdc, oldPen);
-    DeleteObject(plusPen);
-
-    SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, th.panelText);
     SelectObject(hdc, app->hFontBold);
     RECT instText = { tgtIcon.right + 10, instRc.top, instRc.right - 8, instRc.bottom };
     DrawTextW(hdc, L"Install Icon", -1, &instText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    if (app->openSubpanelIndex >= 0 && app->openSubpanelIndex < SLOT_COUNT) {
-        const auto& items = app->slots[app->openSubpanelIndex].subItems;
+    if (slotPtr) {
+        const auto& items = slotPtr->subItems;
         int y = instRc.bottom + 6;
         SelectObject(hdc, app->hFontMain);
         for (size_t i = 0; i < items.size(); ++i) {
@@ -1930,10 +2119,138 @@ static void PaintCalendarPopup(HWND hwnd, AppState* app) {
 }
 
 // ---------------------------------------------------------------------------
-// Adding Programs (Drag & Drop or GetOpenFileNameW)
+// Pure-Win32 Modal Rename Dialog
 // ---------------------------------------------------------------------------
-static void AddProgramToSlot(AppState* app, int slotIdx, const std::wstring& path, bool asSubItem) {
-    if (slotIdx < 0 || slotIdx >= SLOT_COUNT || path.empty()) return;
+struct RenameDlgState {
+    HFONT hFont = nullptr;
+    HWND hwndEdit = nullptr;
+    std::wstring text;
+    bool accepted = false;
+    bool done = false;
+};
+
+static LRESULT CALLBACK RenameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<RenameDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        st = reinterpret_cast<RenameDlgState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        return TRUE;
+    }
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    switch (msg) {
+        case WM_CREATE: {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            st->hwndEdit = CreateWindowExW(
+                WS_EX_CLIENTEDGE, L"EDIT", st->text.c_str(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                12, 12, 248, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(101)),
+                cs->hInstance, nullptr);
+            HWND hOk = CreateWindowExW(
+                0, L"BUTTON", L"OK",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                92, 46, 80, 26, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)),
+                cs->hInstance, nullptr);
+            HWND hCancel = CreateWindowExW(
+                0, L"BUTTON", L"Cancel",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                180, 46, 80, 26, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)),
+                cs->hInstance, nullptr);
+            if (st->hFont) {
+                SendMessageW(st->hwndEdit, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFont), TRUE);
+                SendMessageW(hOk, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFont), TRUE);
+                SendMessageW(hCancel, WM_SETFONT, reinterpret_cast<WPARAM>(st->hFont), TRUE);
+            }
+            SendMessageW(st->hwndEdit, EM_SETSEL, 0, -1);
+            SetFocus(st->hwndEdit);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDOK) {
+                wchar_t buf[256]{};
+                GetWindowTextW(st->hwndEdit, buf, 256);
+                if (buf[0] != L'\0') {
+                    st->text = buf;
+                    st->accepted = true;
+                }
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            } else if (LOWORD(wParam) == IDCANCEL) {
+                st->accepted = false;
+                st->done = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            st->accepted = false;
+            st->done = true;
+            DestroyWindow(hwnd);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static bool PromptRenameDialog(AppState* app, const std::wstring& title, std::wstring& inOutText) {
+    RenameDlgState st{};
+    st.hFont = app->hFontMain;
+    st.text = inOutText;
+
+    RECT ownerRc{};
+    GetWindowRect(app->hwndMain, &ownerRc);
+    int dlgW = 280;
+    int dlgH = 116;
+    int x = ownerRc.left + ((ownerRc.right - ownerRc.left) - dlgW) / 2;
+    int y = ownerRc.top - dlgH - 12;
+
+    HMONITOR mon = MonitorFromWindow(app->hwndMain, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(MONITORINFO);
+    if (GetMonitorInfoW(mon, &mi)) {
+        if (x < mi.rcWork.left) x = mi.rcWork.left;
+        if (x + dlgW > mi.rcWork.right) x = mi.rcWork.right - dlgW;
+        if (y < mi.rcWork.top) y = ownerRc.bottom + 12;
+    }
+
+    HWND hDlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
+        L"bbFrontPanelRenameClass",
+        title.c_str(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        x, y, dlgW, dlgH,
+        app->hwndMain, nullptr, app->hInst, &st);
+    if (!hDlg) return false;
+
+    EnableWindow(app->hwndMain, FALSE);
+    ShowWindow(hDlg, SW_SHOW);
+    UpdateWindow(hDlg);
+    if (st.hwndEdit) SetFocus(st.hwndEdit);
+
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (IsWindow(hDlg) && IsDialogMessageW(hDlg, &msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(app->hwndMain, TRUE);
+    SetForegroundWindow(app->hwndMain);
+    if (st.accepted) {
+        inOutText = st.text;
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Adding Programs & Variable Slots (Drag & Drop or GetOpenFileNameW)
+// ---------------------------------------------------------------------------
+static void AddProgramToSlot(AppState* app, int side, int slotIdx, const std::wstring& path,
+                             bool asSubItem, bool preserveExistingPrimary) {
+    MainSlot* slot = GetSlotPtr(app, side, slotIdx);
+    if (!slot || path.empty()) return;
 
     LaunchItem item{};
     item.path = path;
@@ -1941,17 +2258,50 @@ static void AddProgramToSlot(AppState* app, int slotIdx, const std::wstring& pat
     PopulateItemIcons(item);
 
     if (asSubItem) {
-        app->slots[slotIdx].subItems.push_back(item);
-        if (app->openSubpanelIndex == slotIdx) {
-            RepositionAndShowSubpanel(app, slotIdx);
+        slot->hasSubpanel = true;
+        slot->subItems.push_back(item);
+        if (app->openSubSide == side && app->openSubIndex == slotIdx) {
+            RepositionAndShowSubpanel(app, side, slotIdx);
         }
+        InvalidateRect(app->hwndMain, &slot->arrowRect, FALSE);
     } else {
-        if (app->slots[slotIdx].primary.hIcon48) DestroyIcon(app->slots[slotIdx].primary.hIcon48);
-        if (app->slots[slotIdx].primary.hIcon32) DestroyIcon(app->slots[slotIdx].primary.hIcon32);
-        app->slots[slotIdx].primary = item;
-        InvalidateRect(app->hwndMain, &app->slots[slotIdx].iconRect, FALSE);
+        if (preserveExistingPrimary && !slot->primary.path.empty() && slot->primary.path != path) {
+            slot->hasSubpanel = true;
+            slot->subItems.insert(slot->subItems.begin(), slot->primary);
+            slot->primary = LaunchItem{};
+        } else {
+            FreeLaunchItemIcons(slot->primary);
+        }
+        slot->primary = item;
+        InvalidateRect(app->hwndMain, &slot->iconRect, FALSE);
+        InvalidateRect(app->hwndMain, &slot->arrowRect, FALSE);
+        if (app->openSubSide == side && app->openSubIndex == slotIdx) {
+            RepositionAndShowSubpanel(app, side, slotIdx);
+        }
     }
     SaveConfig(app);
+}
+
+static bool InsertSlotAt(AppState* app, int side, int insertIdx) {
+    auto& vec = (side == 0) ? app->leftSlots : app->rightSlots;
+    if (static_cast<int>(vec.size()) >= MAX_SLOTS_PER_SIDE) return false;
+    CloseSubpanel(app);
+    int idx = std::max(0, std::min(insertIdx, static_cast<int>(vec.size())));
+    vec.insert(vec.begin() + idx, MainSlot{});
+    RelayoutAndResizePanel(app);
+    SaveConfig(app);
+    return true;
+}
+
+static bool DeleteSlotAt(AppState* app, int side, int slotIdx) {
+    auto& vec = (side == 0) ? app->leftSlots : app->rightSlots;
+    if (slotIdx < 0 || slotIdx >= static_cast<int>(vec.size())) return false;
+    CloseSubpanel(app);
+    FreeSlotIcons(vec[static_cast<size_t>(slotIdx)]);
+    vec.erase(vec.begin() + slotIdx);
+    RelayoutAndResizePanel(app);
+    SaveConfig(app);
+    return true;
 }
 
 static bool BrowseForProgram(HWND owner, std::wstring& outPath) {
@@ -1960,11 +2310,11 @@ static bool BrowseForProgram(HWND owner, std::wstring& outPath) {
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
     ofn.lpstrFilter =
-        L"Applicazioni e Collegamenti (*.exe;*.lnk;*.bat;*.cmd;*.sh)\0*.exe;*.lnk;*.bat;*.cmd;*.sh\0"
-        L"Tutti i file (*.*)\0*.*\0";
+        L"Programs and Shortcuts (*.exe;*.lnk;*.bat;*.cmd;*.sh)\0*.exe;*.lnk;*.bat;*.cmd;*.sh\0"
+        L"All Files (*.*)\0*.*\0";
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH * 2;
-    ofn.lpstrTitle = L"Aggiungi programma a bbFrontPanel";
+    ofn.lpstrTitle = L"Select Application for bbFrontPanel";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NODEREFERENCELINKS;
     if (GetOpenFileNameW(&ofn)) {
         outPath = fileBuf;
@@ -1978,31 +2328,86 @@ static void HandleDropFiles(AppState* app, HDROP hDrop, bool fromSubpanel) {
     POINT dropPt{};
     DragQueryPoint(hDrop, &dropPt);
 
+    int targetSide = -1;
     int targetSlot = -1;
     bool asSubItem = fromSubpanel;
 
     if (fromSubpanel) {
-        targetSlot = app->openSubpanelIndex;
+        targetSide = app->openSubSide;
+        targetSlot = app->openSubIndex;
+    } else if (PtInRect(&app->switchBlankRect, dropPt) && count > 0) {
+        UINT len = DragQueryFileW(hDrop, 0, nullptr, 0);
+        if (len > 0) {
+            std::wstring path(len + 1, L'\0');
+            DragQueryFileW(hDrop, 0, &path[0], len + 1);
+            path.resize(len);
+            FreeLaunchItemIcons(app->switchPos3);
+            app->switchPos3.path = path;
+            app->switchPos3.label = DeriveLabelFromPath(path);
+            PopulateItemIcons(app->switchPos3);
+            SaveConfig(app);
+            InvalidateRect(app->hwndMain, &app->switchBlankRect, FALSE);
+            TriggerActivityLed(app);
+        }
+        DragFinish(hDrop);
+        return;
     } else {
-        for (int i = 0; i < SLOT_COUNT; ++i) {
-            if (PtInRect(&app->slots[i].iconRect, dropPt) || PtInRect(&app->slots[i].arrowRect, dropPt)) {
-                targetSlot = i;
-                break;
+        for (size_t i = 0; i < app->leftSlots.size(); ++i) {
+            if (PtInRect(&app->leftSlots[i].arrowRect, dropPt) && app->leftSlots[i].hasSubpanel) {
+                targetSide = 0; targetSlot = static_cast<int>(i); asSubItem = true; break;
+            }
+            if (PtInRect(&app->leftSlots[i].iconRect, dropPt)) {
+                targetSide = 0; targetSlot = static_cast<int>(i); break;
+            }
+        }
+        if (targetSide < 0) {
+            for (size_t i = 0; i < app->rightSlots.size(); ++i) {
+                if (PtInRect(&app->rightSlots[i].arrowRect, dropPt) && app->rightSlots[i].hasSubpanel) {
+                    targetSide = 1; targetSlot = static_cast<int>(i); asSubItem = true; break;
+                }
+                if (PtInRect(&app->rightSlots[i].iconRect, dropPt)) {
+                    targetSide = 1; targetSlot = static_cast<int>(i); break;
+                }
+            }
+        }
+        if (targetSide < 0) {
+            for (size_t i = 0; i < app->leftSlots.size(); ++i) {
+                if (app->leftSlots[i].primary.path.empty()) {
+                    targetSide = 0; targetSlot = static_cast<int>(i); break;
+                }
+            }
+        }
+        if (targetSide < 0) {
+            for (size_t i = 0; i < app->rightSlots.size(); ++i) {
+                if (app->rightSlots[i].primary.path.empty()) {
+                    targetSide = 1; targetSlot = static_cast<int>(i); break;
+                }
+            }
+        }
+        if (targetSide < 0 && static_cast<int>(app->rightSlots.size()) < MAX_SLOTS_PER_SIDE) {
+            int newIdx = static_cast<int>(app->rightSlots.size());
+            if (InsertSlotAt(app, 1, newIdx)) {
+                targetSide = 1;
+                targetSlot = newIdx;
             }
         }
     }
 
-    if (targetSlot < 0) targetSlot = 0;
+    if (targetSide >= 0 && targetSlot >= 0) {
+        for (UINT i = 0; i < count; ++i) {
+            UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+            if (len == 0) continue;
+            std::wstring path(len + 1, L'\0');
+            DragQueryFileW(hDrop, i, &path[0], len + 1);
+            path.resize(len);
 
-    for (UINT i = 0; i < count; ++i) {
-        UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
-        if (len == 0) continue;
-        std::wstring path(len + 1, L'\0');
-        DragQueryFileW(hDrop, i, &path[0], len + 1);
-        path.resize(len);
-
-        bool putInSub = asSubItem || (i > 0);
-        AddProgramToSlot(app, targetSlot, path, putInSub);
+            bool putInSub = asSubItem || (i > 0);
+            AddProgramToSlot(app, targetSide, targetSlot, path, putInSub, !putInSub);
+        }
+        if (asSubItem && !fromSubpanel) {
+            RepositionAndShowSubpanel(app, targetSide, targetSlot);
+        }
+        TriggerActivityLed(app);
     }
 
     DragFinish(hDrop);
@@ -2011,43 +2416,120 @@ static void HandleDropFiles(AppState* app, HDROP hDrop, bool fromSubpanel) {
 // ---------------------------------------------------------------------------
 // Hit Testing & Context Menus
 // ---------------------------------------------------------------------------
-static HitZone HitTestMain(AppState* app, POINT pt) {
-    if (PtInRect(&app->minBtnRect, pt)) return HitZone::MinimizeBtn;
-    if (pt.x < HANDLE_WIDTH) return HitZone::LeftHandle;
-    if (pt.x >= PANEL_WIDTH - HANDLE_WIDTH) return HitZone::RightHandle;
-    if (PtInRect(&app->clockRect, pt)) return HitZone::ClockWidget;
-    if (PtInRect(&app->calendarRect, pt)) return HitZone::CalendarWidget;
-    if (PtInRect(&app->lockRect, pt)) return HitZone::LockBtn;
-    if (PtInRect(&app->exitRect, pt)) return HitZone::ExitBtn;
+static HitTarget HitTestMain(AppState* app, POINT pt) {
+    if (PtInRect(&app->winMenuBtnRect, pt)) return { HitZone::WinMenuBtn, 0, -1 };
+    if (PtInRect(&app->minBtnRect, pt)) return { HitZone::MinimizeBtn, 1, -1 };
+    if (pt.x < HANDLE_WIDTH) return { HitZone::LeftHandle, 0, -1 };
+    if (pt.x >= app->panelWidth - HANDLE_WIDTH) return { HitZone::RightHandle, 1, -1 };
+    if (PtInRect(&app->clockRect, pt)) return { HitZone::ClockWidget, 0, -1 };
+    if (PtInRect(&app->calendarRect, pt)) return { HitZone::CalendarWidget, 0, -1 };
+    if (PtInRect(&app->lockRect, pt)) return { HitZone::LockBtn, 0, -1 };
+    if (PtInRect(&app->switchBlankRect, pt)) return { HitZone::SwitchBlank, 0, -1 };
+    if (PtInRect(&app->exitRect, pt)) return { HitZone::ExitBtn, 0, -1 };
 
     for (int i = 0; i < 4; ++i) {
         if (PtInRect(&app->wsRects[i], pt)) {
-            return static_cast<HitZone>(static_cast<int>(HitZone::WsBtn0) + i);
+            return { HitZone::WsBtn, 0, i };
         }
     }
-    for (int i = 0; i < SLOT_COUNT; ++i) {
-        if (PtInRect(&app->slots[i].arrowRect, pt)) {
-            return static_cast<HitZone>(static_cast<int>(HitZone::SlotArrow0) + i);
+    for (size_t i = 0; i < app->leftSlots.size(); ++i) {
+        if (app->leftSlots[i].hasSubpanel && PtInRect(&app->leftSlots[i].arrowRect, pt)) {
+            return { HitZone::SlotArrow, 0, static_cast<int>(i) };
         }
-        if (PtInRect(&app->slots[i].iconRect, pt)) {
-            return static_cast<HitZone>(static_cast<int>(HitZone::SlotIcon0) + i);
+        if (PtInRect(&app->leftSlots[i].iconRect, pt)) {
+            return { HitZone::SlotIcon, 0, static_cast<int>(i) };
         }
     }
-    return HitZone::None;
+    for (size_t i = 0; i < app->rightSlots.size(); ++i) {
+        if (app->rightSlots[i].hasSubpanel && PtInRect(&app->rightSlots[i].arrowRect, pt)) {
+            return { HitZone::SlotArrow, 1, static_cast<int>(i) };
+        }
+        if (PtInRect(&app->rightSlots[i].iconRect, pt)) {
+            return { HitZone::SlotIcon, 1, static_cast<int>(i) };
+        }
+    }
+    return {};
 }
 
 static void ShowMainContextMenu(AppState* app, POINT screenPt) {
     HMENU hMenu = CreatePopupMenu();
     const wchar_t* themeLabel = app->theme.usingBBLean
-        ? L"Ricarica stile (bbLean attivo)"
-        : L"Ricarica stile (Windows attivo)";
+        ? L"Reload Style (bbLean Active)"
+        : L"Reload Style (Windows Theme)";
     AppendMenuW(hMenu, MF_STRING, IDM_RELOAD_THEME, themeLabel);
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(hMenu, MF_STRING, IDM_ADD_PROGRAM, L"Aggiungi programma...");
-    AppendMenuW(hMenu, MF_STRING, IDM_MINIMIZE_PANEL, L"Riduci a icona");
-    AppendMenuW(hMenu, MF_STRING, IDM_RESET_POS, L"Centra in basso sullo schermo");
+    AppendMenuW(hMenu, MF_STRING | (static_cast<int>(app->leftSlots.size()) >= MAX_SLOTS_PER_SIDE ? MF_GRAYED : 0),
+                IDM_ADD_ICON_LEFT, L"Add Icon (Left)");
+    AppendMenuW(hMenu, MF_STRING | (static_cast<int>(app->rightSlots.size()) >= MAX_SLOTS_PER_SIDE ? MF_GRAYED : 0),
+                IDM_ADD_ICON_RIGHT, L"Add Icon (Right)");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(hMenu, MF_STRING, IDM_EXIT_PANEL, L"Esci da bbFrontPanel");
+    AppendMenuW(hMenu, MF_STRING, IDM_MINIMIZE_PANEL, L"Minimize");
+    AppendMenuW(hMenu, MF_STRING, IDM_RESET_POS, L"Center on Screen");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, IDM_EXIT_PANEL, L"Exit bbFrontPanel");
+
+    SetForegroundWindow(app->hwndMain);
+    TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, app->hwndMain, nullptr);
+    DestroyMenu(hMenu);
+}
+
+static void ShowSlotContextMenu(AppState* app, int side, int slotIdx, POINT screenPt) {
+    const auto& vec = (side == 0) ? app->leftSlots : app->rightSlots;
+    const MainSlot* slot = GetSlotPtr(app, side, slotIdx);
+    if (!slot) return;
+
+    app->ctxSlotSide = side;
+    app->ctxSlotIndex = slotIdx;
+
+    HMENU hMenu = CreatePopupMenu();
+    std::wstring hdr = slot->primary.label.empty() ? L"Empty Slot" : slot->primary.label;
+    AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, hdr.c_str());
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
+    AppendMenuW(hMenu, MF_STRING, IDM_SLOT_TOGGLE_SUBPANEL,
+                slot->hasSubpanel ? L"Delete Subpanel" : L"Add Subpanel");
+    AppendMenuW(hMenu, MF_STRING | (slotIdx == 0 ? MF_GRAYED : 0),
+                IDM_SLOT_MOVE_LEFT, L"Move Left");
+    AppendMenuW(hMenu, MF_STRING | (slotIdx + 1 >= static_cast<int>(vec.size()) ? MF_GRAYED : 0),
+                IDM_SLOT_MOVE_RIGHT, L"Move Right");
+    AppendMenuW(hMenu, MF_STRING | (static_cast<int>(vec.size()) >= MAX_SLOTS_PER_SIDE ? MF_GRAYED : 0),
+                IDM_SLOT_ADD_ICON, L"Add Icon");
+    AppendMenuW(hMenu, MF_STRING, IDM_SLOT_DELETE_ICON, L"Delete Icon");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, IDM_SLOT_SET_PROGRAM, L"Set Program...");
+    AppendMenuW(hMenu, MF_STRING | (slot->primary.path.empty() ? MF_GRAYED : 0),
+                IDM_SLOT_RENAME, L"Rename...");
+    AppendMenuW(hMenu, MF_STRING | (slot->primary.path.empty() ? MF_GRAYED : 0),
+                IDM_SLOT_CLEAR_ICON, L"Clear Icon");
+
+    SetForegroundWindow(app->hwndMain);
+    TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, app->hwndMain, nullptr);
+    DestroyMenu(hMenu);
+}
+
+static void ShowWorkspaceContextMenu(AppState* app, int wsIdx, POINT screenPt) {
+    if (wsIdx < 0 || wsIdx >= 4) return;
+    app->ctxWsIndex = wsIdx;
+
+    HMENU hMenu = CreatePopupMenu();
+    std::wstring hdr = L"Workspace " + app->wsNames[wsIdx];
+    AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, hdr.c_str());
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, IDM_WS_RENAME, L"Rename...");
+
+    SetForegroundWindow(app->hwndMain);
+    TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, app->hwndMain, nullptr);
+    DestroyMenu(hMenu);
+}
+
+static void ShowSwitchBlankContextMenu(AppState* app, POINT screenPt) {
+    HMENU hMenu = CreatePopupMenu();
+    std::wstring hdr = app->switchPos3.path.empty() ? L"Switch Position 3" : app->switchPos3.label;
+    AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, hdr.c_str());
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, IDM_SWITCH3_SET, L"Set Program...");
+    AppendMenuW(hMenu, MF_STRING | (app->switchPos3.path.empty() ? MF_GRAYED : 0), IDM_SWITCH3_RENAME, L"Rename...");
+    AppendMenuW(hMenu, MF_STRING | (app->switchPos3.path.empty() ? MF_GRAYED : 0), IDM_SWITCH3_CLEAR, L"Clear");
 
     SetForegroundWindow(app->hwndMain);
     TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, app->hwndMain, nullptr);
@@ -2057,7 +2539,7 @@ static void ShowMainContextMenu(AppState* app, POINT screenPt) {
 static void CenterPanelBottom(AppState* app) {
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    app->posX = work.left + ((work.right - work.left) - PANEL_WIDTH) / 2;
+    app->posX = work.left + ((work.right - work.left) - app->panelWidth) / 2;
     app->posY = work.bottom - PANEL_HEIGHT - 8;
     SetWindowPos(app->hwndMain, nullptr, app->posX, app->posY, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     SaveConfig(app);
@@ -2089,12 +2571,18 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             int nextHover = -2;
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            RECT instRc = { 6, 6, rc.right - 6, 6 + SUBPANEL_INSTALL_H };
-            if (PtInRect(&instRc, pt)) {
+            RECT closeBtn = { 4, 4, 22, SUBPANEL_TITLE_H };
+            int instTop = 2 + SUBPANEL_TITLE_H + 4;
+            RECT instRc = { 6, instTop, rc.right - 6, instTop + SUBPANEL_INSTALL_H };
+
+            const MainSlot* slotPtr = GetSlotPtr(app, app->openSubSide, app->openSubIndex);
+            if (PtInRect(&closeBtn, pt)) {
+                nextHover = -3;
+            } else if (PtInRect(&instRc, pt)) {
                 nextHover = -1;
-            } else if (app->openSubpanelIndex >= 0) {
+            } else if (slotPtr) {
                 int y = instRc.bottom + 6;
-                int cnt = static_cast<int>(app->slots[app->openSubpanelIndex].subItems.size());
+                int cnt = static_cast<int>(slotPtr->subItems.size());
                 for (int i = 0; i < cnt; ++i) {
                     RECT ir = { 6, y, rc.right - 6, y + SUBPANEL_ITEM_H };
                     if (PtInRect(&ir, pt)) { nextHover = i; break; }
@@ -2116,21 +2604,29 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             }
             return 0;
         case WM_LBUTTONUP: {
-            if (app->openSubpanelIndex < 0) return 0;
+            MainSlot* slotPtr = GetSlotPtr(app, app->openSubSide, app->openSubIndex);
+            if (!slotPtr) return 0;
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            RECT instRc = { 6, 6, rc.right - 6, 6 + SUBPANEL_INSTALL_H };
+            RECT closeBtn = { 4, 4, 22, SUBPANEL_TITLE_H };
+            if (PtInRect(&closeBtn, pt)) {
+                CloseSubpanel(app);
+                return 0;
+            }
+            int instTop = 2 + SUBPANEL_TITLE_H + 4;
+            RECT instRc = { 6, instTop, rc.right - 6, instTop + SUBPANEL_INSTALL_H };
             if (PtInRect(&instRc, pt)) {
-                int slotIdx = app->openSubpanelIndex;
+                int side = app->openSubSide;
+                int slotIdx = app->openSubIndex;
                 std::wstring chosen;
                 if (BrowseForProgram(hwnd, chosen)) {
-                    AddProgramToSlot(app, slotIdx, chosen, true);
+                    AddProgramToSlot(app, side, slotIdx, chosen, true, false);
                 }
                 return 0;
             }
             int y = instRc.bottom + 6;
-            auto& items = app->slots[app->openSubpanelIndex].subItems;
+            auto& items = slotPtr->subItems;
             for (size_t i = 0; i < items.size(); ++i) {
                 RECT ir = { 6, y, rc.right - 6, y + SUBPANEL_ITEM_H };
                 if (PtInRect(&ir, pt)) {
@@ -2144,22 +2640,29 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         }
         case WM_RBUTTONUP: {
-            if (app->openSubpanelIndex < 0) return 0;
+            MainSlot* slotPtr = GetSlotPtr(app, app->openSubSide, app->openSubIndex);
+            if (!slotPtr) return 0;
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            int y = 6 + SUBPANEL_INSTALL_H + 6;
-            auto& items = app->slots[app->openSubpanelIndex].subItems;
+            int y = 2 + SUBPANEL_TITLE_H + 4 + SUBPANEL_INSTALL_H + 6;
+            auto& items = slotPtr->subItems;
             for (size_t i = 0; i < items.size(); ++i) {
                 RECT ir = { 6, y, rc.right - 6, y + SUBPANEL_ITEM_H };
                 if (PtInRect(&ir, pt)) {
-                    app->subContextSlot = app->openSubpanelIndex;
+                    app->subContextSide = app->openSubSide;
+                    app->subContextSlot = app->openSubIndex;
                     app->subContextItem = static_cast<int>(i);
                     POINT spt = pt;
                     ClientToScreen(hwnd, &spt);
                     HMENU hMenu = CreatePopupMenu();
-                    AppendMenuW(hMenu, MF_STRING, IDM_SUB_PROMOTE, L"Imposta nello slot principale");
-                    AppendMenuW(hMenu, MF_STRING, IDM_SUB_REMOVE, L"Rimuovi dal subpanel");
+                    AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, items[i].label.c_str());
+                    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+                    AppendMenuW(hMenu, MF_STRING, IDM_SUB_PROMOTE, L"Promote to Front Panel");
+                    AppendMenuW(hMenu, MF_STRING, IDM_SUB_RENAME, L"Rename...");
+                    AppendMenuW(hMenu, MF_STRING | (i == 0 ? MF_GRAYED : 0), IDM_SUB_MOVE_UP, L"Move Up");
+                    AppendMenuW(hMenu, MF_STRING | (i + 1 >= items.size() ? MF_GRAYED : 0), IDM_SUB_MOVE_DOWN, L"Move Down");
+                    AppendMenuW(hMenu, MF_STRING, IDM_SUB_REMOVE, L"Delete");
                     SetForegroundWindow(hwnd);
                     TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, spt.x, spt.y, 0, hwnd, nullptr);
                     DestroyMenu(hMenu);
@@ -2170,20 +2673,62 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         }
         case WM_COMMAND: {
+            int side = app->subContextSide;
             int sIdx = app->subContextSlot;
             int iIdx = app->subContextItem;
-            if (sIdx >= 0 && sIdx < SLOT_COUNT && iIdx >= 0 &&
-                iIdx < static_cast<int>(app->slots[sIdx].subItems.size())) {
+            MainSlot* slotPtr = GetSlotPtr(app, side, sIdx);
+            if (slotPtr && iIdx >= 0 && iIdx < static_cast<int>(slotPtr->subItems.size())) {
+                auto& vec = slotPtr->subItems;
                 if (LOWORD(wParam) == IDM_SUB_PROMOTE) {
-                    LaunchItem promoted = app->slots[sIdx].subItems[iIdx];
-                    AddProgramToSlot(app, sIdx, promoted.path, false);
+                    // CDE Promote to Front Panel (fpcopymain):
+                    // Keeps all subpanel controls in place; ensures previous main control isn't lost if not yet listed.
+                    const LaunchItem& promoted = vec[static_cast<size_t>(iIdx)];
+                    std::wstring promoLabel = promoted.label;
+                    std::wstring promoPath = promoted.path;
+
+                    if (!slotPtr->primary.path.empty()) {
+                        std::wstring prevLow = ToLowerW(slotPtr->primary.path);
+                        bool alreadyInSub = false;
+                        for (const auto& sub : vec) {
+                            if (ToLowerW(sub.path) == prevLow) { alreadyInSub = true; break; }
+                        }
+                        if (!alreadyInSub) {
+                            LaunchItem savedPrev{};
+                            savedPrev.label = slotPtr->primary.label;
+                            savedPrev.path = slotPtr->primary.path;
+                            PopulateItemIcons(savedPrev);
+                            vec.insert(vec.begin(), savedPrev);
+                        }
+                    }
+
+                    FreeLaunchItemIcons(slotPtr->primary);
+                    slotPtr->primary.label = promoLabel;
+                    slotPtr->primary.path = promoPath;
+                    PopulateItemIcons(slotPtr->primary);
+
+                    SaveConfig(app);
+                    InvalidateRect(app->hwndMain, &slotPtr->iconRect, FALSE);
+                    RepositionAndShowSubpanel(app, side, sIdx);
+                } else if (LOWORD(wParam) == IDM_SUB_RENAME) {
+                    std::wstring name = vec[static_cast<size_t>(iIdx)].label;
+                    if (PromptRenameDialog(app, L"Rename Item", name)) {
+                        vec[static_cast<size_t>(iIdx)].label = name;
+                        SaveConfig(app);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                } else if (LOWORD(wParam) == IDM_SUB_MOVE_UP && iIdx > 0) {
+                    std::swap(vec[static_cast<size_t>(iIdx)], vec[static_cast<size_t>(iIdx - 1)]);
+                    SaveConfig(app);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (LOWORD(wParam) == IDM_SUB_MOVE_DOWN && iIdx + 1 < static_cast<int>(vec.size())) {
+                    std::swap(vec[static_cast<size_t>(iIdx)], vec[static_cast<size_t>(iIdx + 1)]);
+                    SaveConfig(app);
+                    InvalidateRect(hwnd, nullptr, FALSE);
                 } else if (LOWORD(wParam) == IDM_SUB_REMOVE) {
-                    auto& vec = app->slots[sIdx].subItems;
-                    if (vec[iIdx].hIcon48) DestroyIcon(vec[iIdx].hIcon48);
-                    if (vec[iIdx].hIcon32) DestroyIcon(vec[iIdx].hIcon32);
+                    FreeLaunchItemIcons(vec[static_cast<size_t>(iIdx)]);
                     vec.erase(vec.begin() + iIdx);
                     SaveConfig(app);
-                    RepositionAndShowSubpanel(app, sIdx);
+                    RepositionAndShowSubpanel(app, side, sIdx);
                 }
             }
             return 0;
@@ -2277,8 +2822,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case WM_NCHITTEST: {
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             ScreenToClient(hwnd, &pt);
-            HitZone z = HitTestMain(app, pt);
-            if (z == HitZone::LeftHandle || z == HitZone::RightHandle) {
+            HitTarget ht = HitTestMain(app, pt);
+            if (ht.zone == HitZone::LeftHandle || ht.zone == HitZone::RightHandle) {
                 return HTCAPTION;
             }
             return HTCLIENT;
@@ -2294,17 +2839,27 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
 
         case WM_RBUTTONUP: {
-            POINT spt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            HitTarget ht = HitTestMain(app, pt);
+            POINT spt = pt;
             ClientToScreen(hwnd, &spt);
-            ShowMainContextMenu(app, spt);
+            if (ht.zone == HitZone::SlotIcon || ht.zone == HitZone::SlotArrow) {
+                ShowSlotContextMenu(app, ht.side, ht.index, spt);
+            } else if (ht.zone == HitZone::WsBtn) {
+                ShowWorkspaceContextMenu(app, ht.index, spt);
+            } else if (ht.zone == HitZone::SwitchBlank) {
+                ShowSwitchBlankContextMenu(app, spt);
+            } else {
+                ShowMainContextMenu(app, spt);
+            }
             return 0;
         }
 
         case WM_MOUSEMOVE: {
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-            HitZone z = HitTestMain(app, pt);
-            if (z != app->hoverZone) {
-                app->hoverZone = z;
+            HitTarget ht = HitTestMain(app, pt);
+            if (ht != app->hoverTarget) {
+                app->hoverTarget = ht;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             if (!app->trackingMouse) {
@@ -2317,16 +2872,16 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
         case WM_MOUSELEAVE:
             app->trackingMouse = false;
-            if (app->hoverZone != HitZone::None || app->pressedZone != HitZone::None) {
-                app->hoverZone = HitZone::None;
-                app->pressedZone = HitZone::None;
+            if (app->hoverTarget.zone != HitZone::None || app->pressedTarget.zone != HitZone::None) {
+                app->hoverTarget = HitTarget{};
+                app->pressedTarget = HitTarget{};
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
 
         case WM_LBUTTONDOWN: {
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-            app->pressedZone = HitTestMain(app, pt);
+            app->pressedTarget = HitTestMain(app, pt);
             SetCapture(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -2335,34 +2890,44 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case WM_LBUTTONUP: {
             if (GetCapture() == hwnd) ReleaseCapture();
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-            HitZone released = HitTestMain(app, pt);
-            HitZone clicked = (released == app->pressedZone) ? released : HitZone::None;
-            app->pressedZone = HitZone::None;
+            HitTarget released = HitTestMain(app, pt);
+            HitTarget clicked = (released == app->pressedTarget) ? released : HitTarget{};
+            app->pressedTarget = HitTarget{};
             InvalidateRect(hwnd, nullptr, FALSE);
 
-            if (clicked == HitZone::MinimizeBtn) {
+            if (clicked.zone == HitZone::WinMenuBtn) {
+                POINT spt{ app->winMenuBtnRect.left, app->winMenuBtnRect.top };
+                ClientToScreen(hwnd, &spt);
+                ShowMainContextMenu(app, spt);
+            } else if (clicked.zone == HitZone::MinimizeBtn) {
                 CloseSubpanel(app);
                 ShowWindow(app->hwndCal, SW_HIDE);
                 ShowWindow(hwnd, SW_MINIMIZE);
-            } else if (clicked == HitZone::CalendarWidget) {
+            } else if (clicked.zone == HitZone::CalendarWidget) {
                 CloseSubpanel(app);
                 ToggleCalendarPopup(app);
-            } else if (clicked == HitZone::LockBtn) {
+            } else if (clicked.zone == HitZone::LockBtn) {
                 TriggerActivityLed(app);
                 LockWorkStation();
-            } else if (clicked == HitZone::ExitBtn) {
+            } else if (clicked.zone == HitZone::SwitchBlank) {
+                if (!app->switchPos3.path.empty()) {
+                    CloseSubpanel(app);
+                    LaunchTarget(app, app->switchPos3);
+                }
+            } else if (clicked.zone == HitZone::ExitBtn) {
                 DestroyWindow(hwnd);
-            } else if (clicked >= HitZone::WsBtn0 && clicked <= HitZone::WsBtn3) {
-                int wsIdx = static_cast<int>(clicked) - static_cast<int>(HitZone::WsBtn0);
-                SwitchWorkspace(app, wsIdx);
-            } else if (clicked >= HitZone::SlotArrow0 && clicked <= HitZone::SlotArrow5) {
-                int sIdx = static_cast<int>(clicked) - static_cast<int>(HitZone::SlotArrow0);
-                if (app->openSubpanelIndex == sIdx) CloseSubpanel(app);
-                else RepositionAndShowSubpanel(app, sIdx);
-            } else if (clicked >= HitZone::SlotIcon0 && clicked <= HitZone::SlotIcon5) {
-                int sIdx = static_cast<int>(clicked) - static_cast<int>(HitZone::SlotIcon0);
+            } else if (clicked.zone == HitZone::WsBtn) {
+                SwitchWorkspace(app, clicked.index);
+            } else if (clicked.zone == HitZone::SlotArrow) {
+                if (app->openSubSide == clicked.side && app->openSubIndex == clicked.index) {
+                    CloseSubpanel(app);
+                } else {
+                    RepositionAndShowSubpanel(app, clicked.side, clicked.index);
+                }
+            } else if (clicked.zone == HitZone::SlotIcon) {
                 CloseSubpanel(app);
-                LaunchTarget(app, app->slots[sIdx].primary);
+                MainSlot* slot = GetSlotPtr(app, clicked.side, clicked.index);
+                if (slot) LaunchTarget(app, slot->primary);
             }
             return 0;
         }
@@ -2373,8 +2938,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             app->posX = wr.left;
             app->posY = wr.top;
             SaveConfig(app);
-            if (app->openSubpanelIndex >= 0) {
-                RepositionAndShowSubpanel(app, app->openSubpanelIndex);
+            if (app->openSubSide >= 0 && app->openSubIndex >= 0) {
+                RepositionAndShowSubpanel(app, app->openSubSide, app->openSubIndex);
             }
             return 0;
         }
@@ -2389,15 +2954,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     SyncBBLeanConnection(app);
                     RefreshTheme(app);
                     break;
-                case IDM_ADD_PROGRAM: {
-                    std::wstring chosen;
-                    if (BrowseForProgram(hwnd, chosen)) {
-                        int slot = (app->openSubpanelIndex >= 0) ? app->openSubpanelIndex : 2;
-                        AddProgramToSlot(app, slot, chosen, true);
-                        RepositionAndShowSubpanel(app, slot);
-                    }
+                case IDM_ADD_ICON_LEFT:
+                    InsertSlotAt(app, 0, static_cast<int>(app->leftSlots.size()));
                     break;
-                }
+                case IDM_ADD_ICON_RIGHT:
+                    InsertSlotAt(app, 1, static_cast<int>(app->rightSlots.size()));
+                    break;
                 case IDM_MINIMIZE_PANEL:
                     CloseSubpanel(app);
                     ShowWindow(hwnd, SW_MINIMIZE);
@@ -2408,6 +2970,129 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 case IDM_EXIT_PANEL:
                     DestroyWindow(hwnd);
                     break;
+
+                case IDM_SLOT_TOGGLE_SUBPANEL: {
+                    MainSlot* slot = GetSlotPtr(app, app->ctxSlotSide, app->ctxSlotIndex);
+                    if (slot) {
+                        slot->hasSubpanel = !slot->hasSubpanel;
+                        if (!slot->hasSubpanel &&
+                            app->openSubSide == app->ctxSlotSide &&
+                            app->openSubIndex == app->ctxSlotIndex) {
+                            CloseSubpanel(app);
+                        }
+                        SaveConfig(app);
+                        InvalidateRect(hwnd, &slot->arrowRect, FALSE);
+                    }
+                    break;
+                }
+                case IDM_SLOT_MOVE_LEFT: {
+                    int side = app->ctxSlotSide;
+                    int idx = app->ctxSlotIndex;
+                    auto& vec = (side == 0) ? app->leftSlots : app->rightSlots;
+                    if (idx > 0 && idx < static_cast<int>(vec.size())) {
+                        CloseSubpanel(app);
+                        std::swap(vec[static_cast<size_t>(idx)], vec[static_cast<size_t>(idx - 1)]);
+                        ComputeLayout(app);
+                        SaveConfig(app);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                    break;
+                }
+                case IDM_SLOT_MOVE_RIGHT: {
+                    int side = app->ctxSlotSide;
+                    int idx = app->ctxSlotIndex;
+                    auto& vec = (side == 0) ? app->leftSlots : app->rightSlots;
+                    if (idx >= 0 && idx + 1 < static_cast<int>(vec.size())) {
+                        CloseSubpanel(app);
+                        std::swap(vec[static_cast<size_t>(idx)], vec[static_cast<size_t>(idx + 1)]);
+                        ComputeLayout(app);
+                        SaveConfig(app);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                    break;
+                }
+                case IDM_SLOT_ADD_ICON:
+                    InsertSlotAt(app, app->ctxSlotSide, app->ctxSlotIndex + 1);
+                    break;
+                case IDM_SLOT_DELETE_ICON:
+                    DeleteSlotAt(app, app->ctxSlotSide, app->ctxSlotIndex);
+                    break;
+                case IDM_SLOT_SET_PROGRAM: {
+                    std::wstring chosen;
+                    if (BrowseForProgram(hwnd, chosen)) {
+                        AddProgramToSlot(app, app->ctxSlotSide, app->ctxSlotIndex, chosen, false, false);
+                    }
+                    break;
+                }
+                case IDM_SLOT_RENAME: {
+                    MainSlot* slot = GetSlotPtr(app, app->ctxSlotSide, app->ctxSlotIndex);
+                    if (slot && !slot->primary.path.empty()) {
+                        std::wstring name = slot->primary.label;
+                        if (PromptRenameDialog(app, L"Rename Icon", name)) {
+                            slot->primary.label = name;
+                            SaveConfig(app);
+                            InvalidateRect(hwnd, &slot->iconRect, FALSE);
+                            if (app->openSubSide == app->ctxSlotSide && app->openSubIndex == app->ctxSlotIndex) {
+                                InvalidateRect(app->hwndSub, nullptr, FALSE);
+                            }
+                        }
+                    }
+                    break;
+                }
+                case IDM_SLOT_CLEAR_ICON: {
+                    MainSlot* slot = GetSlotPtr(app, app->ctxSlotSide, app->ctxSlotIndex);
+                    if (slot) {
+                        FreeLaunchItemIcons(slot->primary);
+                        slot->primary.label.clear();
+                        slot->primary.path.clear();
+                        SaveConfig(app);
+                        InvalidateRect(hwnd, &slot->iconRect, FALSE);
+                    }
+                    break;
+                }
+                case IDM_WS_RENAME: {
+                    if (app->ctxWsIndex >= 0 && app->ctxWsIndex < 4) {
+                        std::wstring name = app->wsNames[app->ctxWsIndex];
+                        if (PromptRenameDialog(app, L"Rename Workspace", name)) {
+                            app->customWsNames[app->ctxWsIndex] = name;
+                            app->wsNames[app->ctxWsIndex] = name;
+                            SaveConfig(app);
+                            InvalidateRect(hwnd, &app->switchRect, FALSE);
+                        }
+                    }
+                    break;
+                }
+                case IDM_SWITCH3_SET: {
+                    std::wstring chosen;
+                    if (BrowseForProgram(hwnd, chosen)) {
+                        FreeLaunchItemIcons(app->switchPos3);
+                        app->switchPos3.path = chosen;
+                        app->switchPos3.label = DeriveLabelFromPath(chosen);
+                        PopulateItemIcons(app->switchPos3);
+                        SaveConfig(app);
+                        InvalidateRect(hwnd, &app->switchBlankRect, FALSE);
+                    }
+                    break;
+                }
+                case IDM_SWITCH3_RENAME: {
+                    if (!app->switchPos3.path.empty()) {
+                        std::wstring name = app->switchPos3.label;
+                        if (PromptRenameDialog(app, L"Rename Switch Control", name)) {
+                            app->switchPos3.label = name;
+                            SaveConfig(app);
+                            InvalidateRect(hwnd, &app->switchBlankRect, FALSE);
+                        }
+                    }
+                    break;
+                }
+                case IDM_SWITCH3_CLEAR: {
+                    FreeLaunchItemIcons(app->switchPos3);
+                    app->switchPos3.label.clear();
+                    app->switchPos3.path.clear();
+                    SaveConfig(app);
+                    InvalidateRect(hwnd, &app->switchBlankRect, FALSE);
+                    break;
+                }
             }
             return 0;
         }
@@ -2458,14 +3143,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                              reinterpret_cast<WPARAM>(hwnd),
                              reinterpret_cast<LPARAM>(app->bbMessages));
             }
-            for (int i = 0; i < SLOT_COUNT; ++i) {
-                if (app->slots[i].primary.hIcon48) DestroyIcon(app->slots[i].primary.hIcon48);
-                if (app->slots[i].primary.hIcon32) DestroyIcon(app->slots[i].primary.hIcon32);
-                for (auto& sub : app->slots[i].subItems) {
-                    if (sub.hIcon48) DestroyIcon(sub.hIcon48);
-                    if (sub.hIcon32) DestroyIcon(sub.hIcon32);
-                }
-            }
+            for (auto& s : app->leftSlots) FreeSlotIcons(s);
+            for (auto& s : app->rightSlots) FreeSlotIcons(s);
+            FreeLaunchItemIcons(app->switchPos3);
             if (app->hFontMain) DeleteObject(app->hFontMain);
             if (app->hFontSmall) DeleteObject(app->hFontSmall);
             if (app->hFontBold) DeleteObject(app->hFontBold);
@@ -2483,6 +3163,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 // ---------------------------------------------------------------------------
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     AppState app{};
+    app.hInst = hInst;
 
     wchar_t modPath[MAX_PATH]{};
     GetModuleFileNameW(nullptr, modPath, MAX_PATH);
@@ -2492,10 +3173,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     app.iniPath = app.exeDir + L"\\bbFrontPanel.ini";
 
     LoadConfig(&app);
+    ComputeLayout(&app);
 
     WNDCLASSEXW wcMain{};
     wcMain.cbSize = sizeof(wcMain);
-    wcMain.style = CS_DBLCLKS;
     wcMain.lpfnWndProc = MainWndProc;
     wcMain.hInstance = hInst;
     wcMain.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -2519,6 +3200,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     wcCal.lpszClassName = L"bbFrontPanelCalendarClass";
     if (!RegisterClassExW(&wcCal)) return 1;
 
+    WNDCLASSEXW wcRename{};
+    wcRename.cbSize = sizeof(wcRename);
+    wcRename.lpfnWndProc = RenameWndProc;
+    wcRename.hInstance = hInst;
+    wcRename.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wcRename.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    wcRename.lpszClassName = L"bbFrontPanelRenameClass";
+    if (!RegisterClassExW(&wcRename)) return 1;
+
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -2528,11 +3218,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
 
     if (app.posX < vLeft || app.posX > vLeft + vW - 40 ||
         app.posY < vTop  || app.posY > vTop + vH - 40) {
-        app.posX = work.left + ((work.right - work.left) - PANEL_WIDTH) / 2;
+        app.posX = work.left + ((work.right - work.left) - app.panelWidth) / 2;
         app.posY = work.bottom - PANEL_HEIGHT - 8;
     }
 
-    ComputeLayout(&app);
     app.theme = BuildWindowsTheme();
     RebuildFonts(&app);
 
@@ -2542,7 +3231,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
         L"bbFrontPanelClass",
         L"bbFrontPanel",
         WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
-        app.posX, app.posY, PANEL_WIDTH, PANEL_HEIGHT,
+        app.posX, app.posY, app.panelWidth, PANEL_HEIGHT,
         nullptr, nullptr, hInst, &app
     );
     if (!hwndMain) return 1;

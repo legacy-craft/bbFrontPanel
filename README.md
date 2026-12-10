@@ -17,11 +17,12 @@ Written in **C++17** using **pure Win32 APIs** (`windows.h`, `shellapi.h`, `psap
   - Manages the **4 native Windows Virtual Desktops** (`Win + Ctrl + Left/Right` synced with the active virtual desktop).
 - **Normal Window Behavior**
   - Borderless window (`WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU`) without `WS_EX_TOOLWINDOW`, handled as a normal minimizable window by bbLean and the Windows taskbar.
-  - Built-in minimize button on the left handle (`SW_MINIMIZE`) and draggable side handles with window position persistence in `bbFrontPanel.ini`.
+  - Left handle window menu button (`[-]`), right handle minimize button (`[.]`, `SW_MINIMIZE`), and draggable move grips with window position persistence in `bbFrontPanel.ini`.
 - **CDE Front Panel Layout & Subpanels**
   - Analog + digital clock and clickable date widget with an interactive monthly calendar popup.
-  - 6 main icon slots (2 left + 4 right), each with an upper toggle tab that opens a vertical **Subpanel** featuring an **Install Icon** drop zone, item launching, promotion to the main slot, and removal.
-  - Central **Switch** block with Lock (`LockWorkStation`), activity LED indicator, 2×2 workspace grid, and Exit button.
+  - Variable number of icon slots (defaults to the Solaris 7 CDE 3 left + 5 right layout), dynamically resizable via right-click (**Add Icon**, **Delete Icon**, **Move Left/Right**, **Add/Delete Subpanel**).
+  - Upper toggle tab on each slot opening a vertical **Subpanel** with a top **Install Icon** drag-and-drop cell, item launching, **Promote to Front Panel**, **Rename...**, **Move Up/Down**, and **Delete**.
+  - Central **Switch** block with Lock (`LockWorkStation`), Busy indicator LED, optional custom shortcut in Position 3 (Blank by default), 2×2 renamable workspace grid, and `EXIT` button.
 - **Hybrid Windows + WSLg Drag & Drop**
   - Supports dragging and dropping `.exe` binaries, `.lnk` shortcuts (including WSLg Linux Start Menu shortcuts), and files/scripts under `\\wsl.localhost\...` (automatically launched via `wsl.exe`).
   - Extracts real program icons and saves all configuration to `bbFrontPanel.ini`.
