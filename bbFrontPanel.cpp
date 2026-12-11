@@ -111,8 +111,8 @@ static constexpr UINT WM_APP_RESTORE_PANEL = WM_APP + 42;
 // Layout geometry (Compact 32x32 CDE Front Panel proportions)
 static constexpr int PANEL_HEIGHT       = 64;
 static constexpr int HANDLE_WIDTH       = 14;
-static constexpr int SLOT_WIDTH         = 44;
-static constexpr int SLOT_GAP           = 3;
+static constexpr int SLOT_WIDTH         = 42;
+static constexpr int SLOT_GAP           = 2;
 static constexpr int MAX_SLOTS_PER_SIDE = 12;
 static constexpr int SUBPANEL_WIDTH     = 204;
 static constexpr int SUBPANEL_TITLE_H   = 20;
@@ -149,29 +149,32 @@ struct SurfaceStyle {
 };
 
 struct ThemePalette {
-    // Permanent classic CDE neutral grey chassis & subpanels
+    // Classic CDE 1.0 neutral grey structural chassis, handles, tabs & subpanels
     SurfaceStyle panel;
     SurfaceStyle well;
     SurfaceStyle button;
     SurfaceStyle buttonPressed;
 
-    // bbLean-driven (or Windows accent) Switch container & workspace buttons
+    // CDE 1.0 azzurro / bbLean-themed flat icon tray & Switch workspace buttons
+    SurfaceStyle iconTray;
     SurfaceStyle switchWell;
     SurfaceStyle wsNormal;
     SurfaceStyle activeWs;
 
     COLORREF panelText = RGB(18, 20, 26);
+    COLORREF trayText = RGB(18, 20, 26);
     COLORREF wsNormalText = RGB(246, 248, 252);
     COLORREF activeWsText = RGB(255, 255, 255);
+    COLORREF activeWsOutline = RGB(166, 60, 88);
     COLORREF borderColor = RGB(93, 96, 105);
     COLORREF calBannerBg = RGB(108, 134, 166);
     COLORREF calBannerText = RGB(255, 255, 255);
     COLORREF calPageBg = RGB(246, 247, 250);
     COLORREF calPageText = RGB(20, 22, 30);
-    COLORREF clockFaceBg = RGB(242, 244, 248);
+    COLORREF clockFaceBg = RGB(194, 198, 212);
     COLORREF clockHands = RGB(20, 22, 28);
-    COLORREF ledOn = RGB(76, 209, 100);
-    COLORREF ledOff = RGB(122, 128, 124);
+    COLORREF ledOn = RGB(236, 212, 54);
+    COLORREF ledOff = RGB(126, 132, 128);
 
     std::wstring fontName = L"Segoe UI";
     bool usingBBLean = false;
@@ -220,6 +223,7 @@ struct AppState {
 
     HWND hBB = nullptr;
     bool bbRegistered = false;
+    bool stickyCheckedForBB = false;
     std::wstring bbRcPath;
     FILETIME bbRcLastWrite{};
     bool hasBbRcTime = false;
@@ -256,6 +260,10 @@ struct AppState {
 
     RECT winMenuBtnRect{};
     RECT minBtnRect{};
+    RECT leftTrayRect{};
+    RECT rightTrayRect{};
+    RECT clockHeaderRect{};
+    RECT calHeaderRect{};
     RECT clockRect{};
     RECT calendarRect{};
     RECT switchRect{};
@@ -563,17 +571,18 @@ static void InitPermanentCdeGrey(ThemePalette& t) {
     t.buttonPressed = { RGB(148, 152, 170), RGB(148, 152, 170), false, false, true, false };
 
     t.panelText = RGB(18, 20, 26);
+    t.trayText = RGB(18, 20, 26);
     t.borderColor = RGB(93, 96, 105);
-    t.calPageBg = RGB(246, 247, 250);
+    t.calPageBg = RGB(240, 242, 246);
     t.calPageText = RGB(20, 22, 30);
-    t.clockFaceBg = RGB(242, 244, 248);
-    t.clockHands = RGB(20, 22, 28);
-    t.ledOn = RGB(76, 209, 100);
-    t.ledOff = RGB(122, 128, 124);
+    t.clockFaceBg = RGB(188, 192, 206);
+    t.clockHands = RGB(24, 26, 32);
+    t.ledOn = RGB(236, 212, 54);
+    t.ledOff = RGB(126, 132, 128);
 }
 
 static COLORREF AutoContrastText(COLORREF bg) {
-    return (ColorLuminance(bg) > 136) ? RGB(16, 18, 24) : RGB(248, 250, 254);
+    return (ColorLuminance(bg) > 136) ? RGB(16, 18, 24) : RGB(246, 248, 252);
 }
 
 static ThemePalette BuildWindowsTheme() {
@@ -584,7 +593,7 @@ static ThemePalette BuildWindowsTheme() {
     DWORD accentAbgr = 0;
     bool hasAccent = ReadRegDword(HKEY_CURRENT_USER,
         L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", accentAbgr);
-    COLORREF cdeSlate = RGB(106, 134, 168);
+    COLORREF cdeSlate = RGB(106, 136, 168);
     COLORREF accent = hasAccent
         ? RGB(accentAbgr & 0xFF, (accentAbgr >> 8) & 0xFF, (accentAbgr >> 16) & 0xFF)
         : cdeSlate;
@@ -597,20 +606,28 @@ static ThemePalette BuildWindowsTheme() {
         t.fontName = L"Segoe UI";
     }
 
-    COLORREF wsBase = MixColor(cdeSlate, accent, 0.35);
-    t.switchWell = { ScaleColor(wsBase, 0.90), ScaleColor(wsBase, 0.90), false, false, true, false };
+    // Classic CDE 1.0 grey & azzurro-slate harmony
+    COLORREF trayC = MixColor(t.panel.color, RGB(144, 168, 198), 0.35);
+    t.iconTray = { trayC, trayC, false, false, true, true };
+    t.trayText = AutoContrastText(trayC);
+
+    COLORREF wsBase = MixColor(cdeSlate, accent, 0.25);
+    t.switchWell = { ScaleColor(t.panel.color, 0.90), ScaleColor(t.panel.color, 0.90), false, false, true, false };
     t.wsNormal = { wsBase, wsBase, false, false, false, false };
     t.wsNormalText = AutoContrastText(t.wsNormal.color);
 
-    COLORREF wsAct = MixColor(accent, RGB(255, 255, 255), 0.14);
-    if (std::abs(ColorLuminance(wsAct) - ColorLuminance(t.wsNormal.color)) < 22) {
-        wsAct = (ColorLuminance(t.wsNormal.color) > 128) ? ScaleColor(t.wsNormal.color, 0.72) : MixColor(t.wsNormal.color, RGB(230, 238, 248), 0.32);
+    COLORREF wsAct = MixColor(wsBase, RGB(24, 34, 48), 0.16);
+    if (std::abs(ColorLuminance(wsAct) - ColorLuminance(t.wsNormal.color)) < 20) {
+        wsAct = (ColorLuminance(t.wsNormal.color) > 128) ? ScaleColor(t.wsNormal.color, 0.74) : MixColor(t.wsNormal.color, RGB(230, 238, 248), 0.28);
     }
-    t.activeWs = { wsAct, ScaleColor(wsAct, 0.88), true, false, true, false };
+    t.activeWs = { wsAct, ScaleColor(wsAct, 0.90), false, false, true, false };
     t.activeWsText = AutoContrastText(t.activeWs.color);
+    t.activeWsOutline = RGB(168, 56, 86);
 
-    t.calBannerBg = MixColor(cdeSlate, accent, 0.55);
+    t.calBannerBg = MixColor(cdeSlate, accent, 0.45);
     t.calBannerText = AutoContrastText(t.calBannerBg);
+    t.clockFaceBg = MixColor(trayC, RGB(224, 228, 238), 0.35);
+    t.clockHands = AutoContrastText(t.clockFaceBg);
     return t;
 }
 
@@ -681,15 +698,16 @@ static bool WriteFileBytes(const std::wstring& path, const std::string& content)
     return ok && written == content.size();
 }
 
-static void SendBBBroam(HWND hBB, HWND hwndSelf, const char* broam) {
-    if (!hBB || !IsWindow(hBB) || !broam) return;
+static bool SendBBBroam(HWND hBB, HWND hwndSelf, const char* broam) {
+    if (!hBB || !IsWindow(hBB) || !broam) return false;
     COPYDATASTRUCT cds{};
     cds.dwData = BB_BROADCAST;
     cds.cbData = static_cast<DWORD>(std::strlen(broam) + 1);
     cds.lpData = const_cast<char*>(broam);
     DWORD_PTR res = 0;
-    SendMessageTimeoutW(hBB, WM_COPYDATA, reinterpret_cast<WPARAM>(hwndSelf), reinterpret_cast<LPARAM>(&cds),
-                        SMTO_ABORTIFHUNG | SMTO_NORMAL, 500, &res);
+    LRESULT ok = SendMessageTimeoutW(hBB, WM_COPYDATA, reinterpret_cast<WPARAM>(hwndSelf), reinterpret_cast<LPARAM>(&cds),
+                                     SMTO_ABORTIFHUNG | SMTO_NORMAL, 500, &res);
+    return (ok != 0);
 }
 
 static bool GetBBLeanRcPath(HWND hBB, std::wstring& outDir, std::wstring& outRcPath) {
@@ -728,12 +746,81 @@ static void ParseWorkspaceNamesList(const std::string& raw, std::wstring outName
     }
 }
 
+static bool IsWorkspaceNamesKey(const std::string& keyLower) {
+    if (keyLower == "session.screen0.workspacenames" ||
+        keyLower == "workspacenames" ||
+        keyLower == "session.workspacenames" ||
+        keyLower == "session.screen0.workspaces.names") {
+        return true;
+    }
+    const std::string suf1 = ".workspacenames";
+    if (keyLower.size() > suf1.size() &&
+        keyLower.compare(keyLower.size() - suf1.size(), suf1.size(), suf1) == 0) {
+        return true;
+    }
+    const std::string suf2 = ".workspaces.names";
+    if (keyLower.size() > suf2.size() &&
+        keyLower.compare(keyLower.size() - suf2.size(), suf2.size(), suf2) == 0) {
+        return true;
+    }
+    return false;
+}
+
+static bool ReadBBLeanWorkspaceNamesFromRcText(const std::string& rcContent, std::wstring outNames[4]) {
+    std::istringstream rcStream(rcContent);
+    std::string line;
+    bool firstLine = true;
+    while (std::getline(rcStream, line)) {
+        if (firstLine) {
+            firstLine = false;
+            if (line.size() >= 3 &&
+                static_cast<unsigned char>(line[0]) == 0xEF &&
+                static_cast<unsigned char>(line[1]) == 0xBB &&
+                static_cast<unsigned char>(line[2]) == 0xBF) {
+                line.erase(0, 3);
+            }
+        }
+        std::string clean = TrimA(line);
+        if (clean.empty() || clean[0] == '!' || clean[0] == '#' || clean[0] == ';') continue;
+        size_t colon = clean.find(':');
+        if (colon == std::string::npos) continue;
+        std::string key = ToLowerA(TrimA(clean.substr(0, colon)));
+        if (IsWorkspaceNamesKey(key)) {
+            std::string val = TrimA(clean.substr(colon + 1));
+            if (!val.empty()) {
+                ParseWorkspaceNamesList(val, outNames);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool ReadBBLeanWorkspaceNamesFromDir(const std::wstring& bbDir, const std::string& primaryRcContent,
+                                             std::wstring outNames[4]) {
+    outNames[0] = L"Workspace 1";
+    outNames[1] = L"Workspace 2";
+    outNames[2] = L"Workspace 3";
+    outNames[3] = L"Workspace 4";
+
+    if (!primaryRcContent.empty() && ReadBBLeanWorkspaceNamesFromRcText(primaryRcContent, outNames)) {
+        return true;
+    }
+    static const wchar_t* extraFiles[3] = { L"\\extensions.rc", L"\\bblean.rc", L"\\bbLean.rc" };
+    for (const wchar_t* fname : extraFiles) {
+        std::string extra;
+        if (ReadFileBytes(bbDir + fname, extra) && ReadBBLeanWorkspaceNamesFromRcText(extra, outNames)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void SyncBBLeanWorkspaceNamesFromRc(AppState* app, bool force) {
     if (!app || !app->hBB || !IsWindow(app->hBB)) return;
-    if (app->bbRcPath.empty()) {
-        std::wstring bbDir;
-        if (!GetBBLeanRcPath(app->hBB, bbDir, app->bbRcPath)) return;
-    }
+    std::wstring bbDir, rcPath;
+    if (!GetBBLeanRcPath(app->hBB, bbDir, rcPath)) return;
+    app->bbRcPath = rcPath;
 
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (!GetFileAttributesExW(app->bbRcPath.c_str(), GetFileExInfoStandard, &fad)) return;
@@ -746,35 +833,18 @@ static void SyncBBLeanWorkspaceNamesFromRc(AppState* app, bool force) {
     app->bbRcLastWrite = fad.ftLastWriteTime;
     app->hasBbRcTime = true;
 
-    std::wstring nextNames[4] = { L"One", L"Two", L"Three", L"Four" };
-    bool foundKey = false;
-    std::istringstream rcStream(rcContent);
-    std::string line;
-    while (std::getline(rcStream, line)) {
-        std::string clean = TrimA(line);
-        if (clean.empty() || clean[0] == '!' || clean[0] == '#') continue;
-        size_t colon = clean.find(':');
-        if (colon == std::string::npos) continue;
-        std::string key = ToLowerA(TrimA(clean.substr(0, colon)));
-        if (key == "session.screen0.workspacenames") {
-            std::string val = TrimA(clean.substr(colon + 1));
-            ParseWorkspaceNamesList(val, nextNames);
-            foundKey = true;
-            break;
+    std::wstring nextNames[4];
+    ReadBBLeanWorkspaceNamesFromDir(bbDir, rcContent, nextNames);
+
+    bool changed = false;
+    for (int i = 0; i < 4; ++i) {
+        if (app->wsNames[i] != nextNames[i]) {
+            app->wsNames[i] = nextNames[i];
+            changed = true;
         }
     }
-
-    if (foundKey) {
-        bool changed = false;
-        for (int i = 0; i < 4; ++i) {
-            if (app->wsNames[i] != nextNames[i]) {
-                app->wsNames[i] = nextNames[i];
-                changed = true;
-            }
-        }
-        if (changed && app->hwndMain) {
-            InvalidateRect(app->hwndMain, &app->switchRect, FALSE);
-        }
+    if (changed && app->hwndMain) {
+        InvalidateRect(app->hwndMain, &app->switchRect, FALSE);
     }
 }
 
@@ -808,11 +878,11 @@ static void WriteBBLeanWorkspaceNamesToRc(AppState* app) {
     bool replaced = false;
     for (std::string& ln : lines) {
         std::string clean = TrimA(ln);
-        if (clean.empty() || clean[0] == '!' || clean[0] == '#') continue;
+        if (clean.empty() || clean[0] == '!' || clean[0] == '#' || clean[0] == ';') continue;
         size_t colon = clean.find(':');
         if (colon == std::string::npos) continue;
         std::string keyLower = ToLowerA(TrimA(clean.substr(0, colon)));
-        if (keyLower == "session.screen0.workspacenames") {
+        if (IsWorkspaceNamesKey(keyLower)) {
             std::vector<std::string> extras;
             std::string existingVal = TrimA(clean.substr(colon + 1));
             std::stringstream vs(existingVal);
@@ -891,28 +961,35 @@ static bool ReadBBLeanStyle(HWND hBB, AppState* app, ThemePalette& out) {
     }
 
     std::string styleRel;
-    std::wstring parsedNames[4] = { L"One", L"Two", L"Three", L"Four" };
-    bool hasWsNames = false;
     std::istringstream rcStream(rcContent);
     std::string line;
+    bool firstLine = true;
     while (std::getline(rcStream, line)) {
+        if (firstLine) {
+            firstLine = false;
+            if (line.size() >= 3 &&
+                static_cast<unsigned char>(line[0]) == 0xEF &&
+                static_cast<unsigned char>(line[1]) == 0xBB &&
+                static_cast<unsigned char>(line[2]) == 0xBF) {
+                line.erase(0, 3);
+            }
+        }
         std::string clean = TrimA(line);
-        if (clean.empty() || clean[0] == '!' || clean[0] == '#') continue;
+        if (clean.empty() || clean[0] == '!' || clean[0] == '#' || clean[0] == ';') continue;
         size_t colon = clean.find(':');
         if (colon == std::string::npos) continue;
         std::string key = ToLowerA(TrimA(clean.substr(0, colon)));
         std::string val = TrimA(clean.substr(colon + 1));
-        if (key == "session.stylefile") {
+        if (key == "session.stylefile" || key == "session.screen0.stylefile") {
             styleRel = val;
-        } else if (key == "session.screen0.workspacenames") {
-            ParseWorkspaceNamesList(val, parsedNames);
-            hasWsNames = true;
+            break;
         }
     }
-    if (hasWsNames) {
-        for (int i = 0; i < 4; ++i) {
-            app->wsNames[i] = parsedNames[i];
-        }
+
+    std::wstring parsedNames[4];
+    ReadBBLeanWorkspaceNamesFromDir(bbDir, rcContent, parsedNames);
+    for (int i = 0; i < 4; ++i) {
+        app->wsNames[i] = parsedNames[i];
     }
     if (styleRel.empty()) return false;
 
@@ -1019,7 +1096,16 @@ static bool ReadBBLeanStyle(HWND hBB, AppState* app, ThemePalette& out) {
 
     if (!hasFont) bb.fontName = L"Tahoma";
 
-    // Apply bbLean colors to the central Switch block & workspace buttons
+    // Flat icon tray adopts bbLean toolbar theme; outer frame, handles, tabs, Lock & EXIT remain CDE 1.0 grey
+    bb.iconTray = toolbarSurf;
+    bb.iconTray.sunken = false;
+    bb.iconTray.flat = true;
+    COLORREF trayMid = MixColor(bb.iconTray.color, bb.iconTray.colorTo, 0.5);
+    bb.trayText = (hasTextColor && std::abs(ColorLuminance(toolbarTextCol) - ColorLuminance(trayMid)) >= 75)
+        ? toolbarTextCol
+        : AutoContrastText(trayMid);
+
+    // Switch grid recessed groove and bbLean workspace buttons
     bb.switchWell = toolbarSurf;
     bb.switchWell.color = ScaleColor(toolbarSurf.color, 0.88);
     bb.switchWell.colorTo = ScaleColor(toolbarSurf.colorTo, 0.88);
@@ -1028,6 +1114,7 @@ static bool ReadBBLeanStyle(HWND hBB, AppState* app, ThemePalette& out) {
 
     bb.wsNormal = btnSurf;
     bb.wsNormal.sunken = false;
+    bb.wsNormal.flat = false;
     bb.wsNormalText = (hasTextColor && std::abs(ColorLuminance(toolbarTextCol) - ColorLuminance(bb.wsNormal.color)) >= 75)
         ? toolbarTextCol
         : AutoContrastText(bb.wsNormal.color);
@@ -1041,9 +1128,17 @@ static bool ReadBBLeanStyle(HWND hBB, AppState* app, ThemePalette& out) {
         bb.activeWs.colorTo = ScaleColor(bb.activeWs.color, 0.88);
     }
     bb.activeWsText = AutoContrastText(bb.activeWs.color);
+    bb.activeWsOutline = hasWindowFocus ? windowFocusColor : MixColor(bb.activeWs.color, bb.activeWsText, 0.42);
+    if (std::abs(ColorLuminance(bb.activeWsOutline) - ColorLuminance(bb.activeWs.color)) < 35) {
+        bb.activeWsOutline = MixColor(bb.activeWs.color, bb.activeWsText, 0.55);
+    }
 
     bb.calBannerBg = hasBtnPressed ? btnPressedSurf.color : (hasWindowFocus ? windowFocusColor : ScaleColor(bb.wsNormal.color, 0.76));
     bb.calBannerText = AutoContrastText(bb.calBannerBg);
+
+    COLORREF dialBase = MixColor(trayMid, RGB(190, 196, 210), 0.45);
+    bb.clockFaceBg = dialBase;
+    bb.clockHands = AutoContrastText(dialBase);
 
     out = bb;
     return true;
@@ -1529,9 +1624,10 @@ static void SwitchWorkspace(AppState* app, int targetIdx) {
     TriggerActivityLed(app);
 
     if (app->hBB && IsWindow(app->hBB)) {
-        char broam[48]{};
-        std::snprintf(broam, sizeof(broam), "@BBCore.Workspace%d", targetIdx + 1);
+        char broam[64]{};
+        std::snprintf(broam, sizeof(broam), "@BBCore.SwitchToWorkspace %d", targetIdx + 1);
         SendBBBroam(app->hBB, app->hwndMain, broam);
+        PostMessageW(app->hBB, BB_WORKSPACE, BBWS_SWITCHTODESK, static_cast<LPARAM>(targetIdx));
         app->activeWorkspace = targetIdx;
     } else {
         int realCur = app->activeWorkspace;
@@ -1549,12 +1645,50 @@ static void SwitchWorkspace(AppState* app, int targetIdx) {
     if (app->hwndMain) InvalidateRect(app->hwndMain, &app->switchRect, FALSE);
 }
 
+static void EnsureBBLeanStickyEntry(AppState* app) {
+    if (!app || !app->hBB || !IsWindow(app->hBB) || app->stickyCheckedForBB) return;
+    app->stickyCheckedForBB = true;
+
+    std::wstring bbDir, rcPath;
+    if (!GetBBLeanRcPath(app->hBB, bbDir, rcPath)) return;
+
+    std::wstring stickyPath = bbDir + L"\\StickyWindows.ini";
+    std::string content;
+    ReadFileBytes(stickyPath, content);
+
+    bool hasEntry = false;
+    std::istringstream iss(content);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string clean = ToLowerA(TrimA(line));
+        if (clean.empty() || clean[0] == '!' || clean[0] == '#' || clean[0] == ';') continue;
+        if (clean == "bbfrontpanel.exe" || clean == "bbfrontpanelclass" || clean == "bbfrontpanel") {
+            hasEntry = true;
+            break;
+        }
+    }
+
+    if (!hasEntry) {
+        std::string nl = (content.find("\r\n") != std::string::npos || content.empty()) ? "\r\n" : "\n";
+        std::string updated = content;
+        if (!updated.empty() && updated.back() != '\n') {
+            updated += nl;
+        }
+        updated += "bbFrontPanel.exe" + nl;
+        if (WriteFileBytes(stickyPath, updated)) {
+            SendBBBroam(app->hBB, app->hwndMain, "@BBCore.Reconfigure");
+        }
+    }
+}
+
 static void SyncBBLeanConnection(AppState* app) {
     HWND found = FindWindowW(L"BlackboxClass", nullptr);
     if (found && IsWindow(found)) {
         if (!app->bbRegistered || app->hBB != found) {
             app->hBB = found;
             app->bbRegistered = true;
+            app->stickyCheckedForBB = false;
+            EnsureBBLeanStickyEntry(app);
             RefreshTheme(app);
         } else {
             bool rcChanged = false;
@@ -1584,6 +1718,7 @@ static void SyncBBLeanConnection(AppState* app) {
         if (app->bbRegistered) {
             app->hBB = nullptr;
             app->bbRegistered = false;
+            app->stickyCheckedForBB = false;
             app->bbRcPath.clear();
             app->hasBbRcTime = false;
             app->bbStylePath.clear();
@@ -1641,30 +1776,34 @@ static void HandleBBDesktopInfo(AppState* app, LPARAM lParam) {
 static void ComputeLayout(AppState* app) {
     const int topY = 4;
     const int widgetH = PANEL_HEIGHT - 8; // 56px
+    const int arrowH = 11;
+    const int trayTop = topY + arrowH + 1;    // 16
+    const int trayBottom = topY + widgetH + 1; // 61
 
     app->winMenuBtnRect = { 2, 4, HANDLE_WIDTH - 2, 4 + (HANDLE_WIDTH - 4) };
 
     int x = HANDLE_WIDTH + 3;
+    int leftTrayStart = x - 1;
 
-    app->clockRect = { x, topY, x + 48, topY + widgetH };
-    x += 48 + 3;
+    app->clockHeaderRect = { x, topY, x + 46, topY + arrowH };
+    app->clockRect       = { x, trayTop + 2, x + 46, trayBottom - 2 };
+    x += 46 + SLOT_GAP;
 
-    app->calendarRect = { x, topY, x + 42, topY + widgetH };
-    x += 42 + 3;
-
-    const int arrowH = 12;
-    const int iconBoxY = topY + arrowH + 2;
-    const int iconBoxH = widgetH - arrowH - 2; // 42px for 32x32 icon
+    app->calHeaderRect   = { x, topY, x + 40, topY + arrowH };
+    app->calendarRect    = { x, trayTop + 2, x + 40, trayBottom - 2 };
+    x += 40 + SLOT_GAP;
 
     for (auto& slot : app->leftSlots) {
         slot.arrowRect = { x, topY, x + SLOT_WIDTH, topY + arrowH };
-        slot.iconRect  = { x, iconBoxY, x + SLOT_WIDTH, iconBoxY + iconBoxH };
+        slot.iconRect  = { x, trayTop + 2, x + SLOT_WIDTH, trayBottom - 2 };
         x += SLOT_WIDTH + SLOT_GAP;
     }
+    int leftTrayEnd = x - SLOT_GAP + 1;
+    app->leftTrayRect = { leftTrayStart, trayTop, leftTrayEnd, trayBottom };
 
     x += 2;
 
-    const int switchW = 166;
+    const int switchW = 176;
     app->switchRect = { x, topY, x + switchW, topY + widgetH };
     {
         int sx = x + 5;
@@ -1673,39 +1812,49 @@ static void ComputeLayout(AppState* app) {
         app->lockRect        = { sx, sy, sx + 22, sy + 22 };
         app->switchBlankRect = { sx, sy + 26, sx + 22, sy + 48 };
 
-        int wx = sx + 26;
-        int wsW = 50;
+        int wx = sx + 27;
+        int wsW = 54;
         int wsH = 22;
         app->wsRects[0] = { wx, sy, wx + wsW, sy + wsH };
         app->wsRects[1] = { wx + wsW + 4, sy, wx + wsW * 2 + 4, sy + wsH };
         app->wsRects[2] = { wx, sy + wsH + 4, wx + wsW, sy + wsH * 2 + 4 };
         app->wsRects[3] = { wx + wsW + 4, sy + wsH + 4, wx + wsW * 2 + 4, sy + wsH * 2 + 4 };
 
-        // Position 2 (top-right): Busy/Activity LED; Position 4 (bottom-right): EXIT
-        int ex = wx + wsW * 2 + 8;
+        // Position 2 (top-right): Busy/Activity LED; Position 4 (bottom-right): Exit icon (22x22)
+        int ex = wx + wsW * 2 + 9;
         app->activityRect = { ex, sy, ex + 22, sy + 22 };
         app->exitRect     = { ex, sy + 26, ex + 22, sy + 48 };
     }
     x += switchW + 4;
 
+    int rightTrayStart = x - 1;
     for (auto& slot : app->rightSlots) {
         slot.arrowRect = { x, topY, x + SLOT_WIDTH, topY + arrowH };
-        slot.iconRect  = { x, iconBoxY, x + SLOT_WIDTH, iconBoxY + iconBoxH };
+        slot.iconRect  = { x, trayTop + 2, x + SLOT_WIDTH, trayBottom - 2 };
         x += SLOT_WIDTH + SLOT_GAP;
     }
+    int rightTrayEnd = app->rightSlots.empty() ? rightTrayStart : (x - SLOT_GAP + 1);
+    app->rightTrayRect = { rightTrayStart, trayTop, rightTrayEnd, trayBottom };
 
-    app->panelWidth = x + HANDLE_WIDTH;
+    app->panelWidth = (app->rightSlots.empty() ? x : (x - SLOT_GAP + 3)) + HANDLE_WIDTH;
     app->minBtnRect = {
         app->panelWidth - HANDLE_WIDTH + 2, 4,
         app->panelWidth - 2, 4 + (HANDLE_WIDTH - 4)
     };
 }
 
-static void GetBottomCenterPosition(int panelWidth, int& outX, int& outY) {
+static void GetBottomCenterPosition(HWND hwndRef, int panelWidth, int& outX, int& outY) {
     RECT work{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    HMONITOR mon = hwndRef ? MonitorFromWindow(hwndRef, MONITOR_DEFAULTTONEAREST) : nullptr;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        work = mi.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    }
     outX = work.left + ((work.right - work.left) - panelWidth) / 2;
-    outY = work.bottom - PANEL_HEIGHT - 8;
+    outY = work.bottom - PANEL_HEIGHT;
 }
 
 static void RelayoutAndResizePanel(AppState* app) {
@@ -1713,7 +1862,7 @@ static void RelayoutAndResizePanel(AppState* app) {
     if (!app->hwndMain) return;
 
     if (app->anchorBottomCenter) {
-        GetBottomCenterPosition(app->panelWidth, app->posX, app->posY);
+        GetBottomCenterPosition(app->hwndMain, app->panelWidth, app->posX, app->posY);
     } else {
         int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
         int vW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -1732,25 +1881,51 @@ static void RelayoutAndResizePanel(AppState* app) {
 // ---------------------------------------------------------------------------
 // GDI Painting (styled dynamically by bbLean or Windows native theme)
 // ---------------------------------------------------------------------------
-static void DrawTriangle(HDC hdc, int cx, int cy, bool up, COLORREF fill) {
+static void DrawTriangle(HDC hdc, int cx, int cy, bool up, COLORREF /*fill*/) {
     POINT pts[3];
     if (up) {
         pts[0] = { cx, cy - 3 };
-        pts[1] = { cx - 4, cy + 2 };
-        pts[2] = { cx + 4, cy + 2 };
+        pts[1] = { cx - 5, cy + 2 };
+        pts[2] = { cx + 5, cy + 2 };
     } else {
-        pts[0] = { cx - 4, cy - 2 };
-        pts[1] = { cx + 4, cy - 2 };
+        pts[0] = { cx - 5, cy - 2 };
+        pts[1] = { cx + 5, cy - 2 };
         pts[2] = { cx, cy + 3 };
     }
-    HBRUSH br = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, 1, fill);
+    COLORREF bodyCol = RGB(166, 170, 188);
+    COLORREF hiCol = RGB(232, 235, 244);
+    COLORREF shCol = RGB(74, 78, 88);
+
+    HBRUSH br = CreateSolidBrush(bodyCol);
+    HPEN nullPen = CreatePen(PS_NULL, 0, 0);
     HGDIOBJ oldBr = SelectObject(hdc, br);
-    HGDIOBJ oldPen = SelectObject(hdc, pen);
+    HGDIOBJ oldPen = SelectObject(hdc, nullPen);
     Polygon(hdc, pts, 3);
+
+    HPEN pHi = CreatePen(PS_SOLID, 1, up ? hiCol : shCol);
+    HPEN pSh = CreatePen(PS_SOLID, 1, up ? shCol : hiCol);
+    if (up) {
+        SelectObject(hdc, pHi);
+        MoveToEx(hdc, pts[1].x, pts[1].y, nullptr);
+        LineTo(hdc, pts[0].x, pts[0].y);
+        SelectObject(hdc, pSh);
+        LineTo(hdc, pts[2].x, pts[2].y);
+        LineTo(hdc, pts[1].x, pts[1].y);
+    } else {
+        SelectObject(hdc, pSh);
+        MoveToEx(hdc, pts[0].x, pts[0].y, nullptr);
+        LineTo(hdc, pts[1].x, pts[1].y);
+        SelectObject(hdc, pHi);
+        LineTo(hdc, pts[2].x, pts[2].y);
+        SelectObject(hdc, pSh);
+        LineTo(hdc, pts[0].x, pts[0].y);
+    }
+
     SelectObject(hdc, oldPen);
     SelectObject(hdc, oldBr);
-    DeleteObject(pen);
+    DeleteObject(pHi);
+    DeleteObject(pSh);
+    DeleteObject(nullPen);
     DeleteObject(br);
 }
 
@@ -1765,53 +1940,77 @@ static void DrawHandle(HDC hdc, AppState* app, const RECT& rc, bool isLeft) {
                       th.borderColor, btnPressed, true);
 
     if (isLeft) {
-        // Window menu [-] bar icon (Solaris CDE fpmove)
         int midY = (btnRc.top + btnRc.bottom) / 2;
         RECT bar = { btnRc.left + 2, midY - 1, btnRc.right - 2, midY + 1 };
         FillSolidRect(hdc, bar, th.panelText);
     } else {
-        // Minimize [.] square icon (Solaris CDE fpmin)
         int cx = (btnRc.left + btnRc.right) / 2;
         int cy = (btnRc.top + btnRc.bottom) / 2;
         RECT dot = { cx - 1, cy - 1, cx + 2, cy + 2 };
         FillSolidRect(hdc, dot, th.panelText);
     }
 
-    COLORREF grip = MixColor(th.panel.color, th.panelText, 0.28);
-    HPEN gripPen = CreatePen(PS_SOLID, 1, grip);
-    HGDIOBJ oldPen = SelectObject(hdc, gripPen);
-    int startY = btnRc.bottom + 5;
-    for (int y = startY; y < rc.bottom - 5; y += 4) {
-        MoveToEx(hdc, rc.left + 3, y, nullptr);
-        LineTo(hdc, rc.right - 3, y);
+    // Authentic CDE embossed handle ribs (shadow + highlight pair)
+    COLORREF ribDark = MixColor(th.panel.color, RGB(0, 0, 0), 0.36);
+    COLORREF ribLight = MixColor(th.panel.color, RGB(255, 255, 255), 0.32);
+    HPEN pDark = CreatePen(PS_SOLID, 1, ribDark);
+    HPEN pLight = CreatePen(PS_SOLID, 1, ribLight);
+    HGDIOBJ oldPen = SelectObject(hdc, pDark);
+    int startY = btnRc.bottom + 4;
+    for (int y = startY; y < rc.bottom - 5; y += 3) {
+        SelectObject(hdc, pDark);
+        MoveToEx(hdc, rc.left + 2, y, nullptr);
+        LineTo(hdc, rc.right - 2, y);
+        SelectObject(hdc, pLight);
+        MoveToEx(hdc, rc.left + 2, y + 1, nullptr);
+        LineTo(hdc, rc.right - 2, y + 1);
     }
     SelectObject(hdc, oldPen);
-    DeleteObject(gripPen);
+    DeleteObject(pDark);
+    DeleteObject(pLight);
+}
+
+static void DrawTopTabCell(HDC hdc, const RECT& rc, const ThemePalette& th,
+                           bool hasArrow, bool arrowOpen, bool arrowPressed, bool arrowHover) {
+    SurfaceStyle tabSt = th.panel;
+    if (arrowHover && hasArrow && !arrowPressed) {
+        tabSt.color = MixColor(tabSt.color, RGB(255, 255, 255), 0.14);
+        tabSt.colorTo = tabSt.color;
+    } else if (arrowPressed && hasArrow) {
+        tabSt = th.buttonPressed;
+    }
+    DrawStyledSurface(hdc, rc, tabSt, th.borderColor, hasArrow && arrowPressed, true);
+
+    if (hasArrow) {
+        int acx = (rc.left + rc.right) / 2;
+        int acy = (rc.top + rc.bottom) / 2;
+        DrawTriangle(hdc, acx, acy, !arrowOpen, th.panelText);
+    }
 }
 
 static void DrawClockWidget(HDC hdc, AppState* app) {
     const ThemePalette& th = app->theme;
     const RECT& rc = app->clockRect;
-    DrawStyledSurface(hdc, rc, th.well, th.borderColor, false, true);
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
 
     int cx = (rc.left + rc.right) / 2;
-    int cy = rc.top + 20;
-    int r = 15;
+    int cy = rc.top + 13;
+    int r = 12;
 
+    // CDE-style matte clock face directly on flat tray (no separate outer box)
     HBRUSH dialBr = CreateSolidBrush(th.clockFaceBg);
-    HPEN dialPen = CreatePen(PS_SOLID, 1, th.borderColor);
+    HPEN dialOuter = CreatePen(PS_SOLID, 1, MixColor(th.clockFaceBg, RGB(0, 0, 0), 0.42));
     HGDIOBJ oldBr = SelectObject(hdc, dialBr);
-    HGDIOBJ oldPen = SelectObject(hdc, dialPen);
-    Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+    HGDIOBJ oldPen = SelectObject(hdc, dialOuter);
+    Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
     SelectObject(hdc, oldBr);
     SelectObject(hdc, oldPen);
     DeleteObject(dialBr);
-    DeleteObject(dialPen);
+    DeleteObject(dialOuter);
 
-    HPEN tickPen = CreatePen(PS_SOLID, 1, MixColor(th.clockHands, th.clockFaceBg, 0.45));
+    HPEN tickPen = CreatePen(PS_SOLID, 1, MixColor(th.clockHands, th.clockFaceBg, 0.35));
     oldPen = SelectObject(hdc, tickPen);
     for (int i = 0; i < 12; ++i) {
         double ang = (i * 30.0 - 90.0) * 3.1415926535 / 180.0;
@@ -1844,19 +2043,19 @@ static void DrawClockWidget(HDC hdc, AppState* app) {
     DeleteObject(mPen);
 
     double sAng = (st.wSecond * 6.0 - 90.0) * 3.1415926535 / 180.0;
-    HPEN sPen = CreatePen(PS_SOLID, 1, RGB(205, 62, 62));
+    HPEN sPen = CreatePen(PS_SOLID, 1, RGB(212, 68, 68));
     oldPen = SelectObject(hdc, sPen);
     MoveToEx(hdc, cx, cy, nullptr);
-    LineTo(hdc, cx + static_cast<int>(std::lround((r * 0.85) * std::cos(sAng))),
-                cy + static_cast<int>(std::lround((r * 0.85) * std::sin(sAng))));
+    LineTo(hdc, cx + static_cast<int>(std::lround((r * 0.82) * std::cos(sAng))),
+                cy + static_cast<int>(std::lround((r * 0.82) * std::sin(sAng))));
     SelectObject(hdc, oldPen);
     DeleteObject(sPen);
 
     wchar_t timeStr[16]{};
     _snwprintf(timeStr, 16, L"%02d:%02d", st.wHour, st.wMinute);
-    RECT digRc = { rc.left + 2, rc.bottom - 16, rc.right - 2, rc.bottom - 2 };
+    RECT digRc = { rc.left + 1, rc.bottom - 13, rc.right - 1, rc.bottom };
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, th.panelText);
+    SetTextColor(hdc, th.trayText);
     SelectObject(hdc, app->hFontBold);
     DrawTextW(hdc, timeStr, -1, &digRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
@@ -1865,7 +2064,13 @@ static void DrawCalendarWidget(HDC hdc, AppState* app) {
     const ThemePalette& th = app->theme;
     const RECT& rc = app->calendarRect;
     bool pressed = (app->pressedTarget.zone == HitZone::CalendarWidget);
-    DrawStyledSurface(hdc, rc, pressed ? th.buttonPressed : th.button, th.borderColor, pressed, true);
+    bool hover = (app->hoverTarget.zone == HitZone::CalendarWidget);
+
+    if (pressed) {
+        DrawBevelEdge(hdc, rc, false, MixColor(th.iconTray.color, th.iconTray.colorTo, 0.5));
+    } else if (hover) {
+        DrawBevelEdge(hdc, rc, true, MixColor(th.iconTray.color, RGB(255, 255, 255), 0.14));
+    }
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
@@ -1878,10 +2083,15 @@ static void DrawCalendarWidget(HDC hdc, AppState* app) {
         L"Sun", L"Mon", L"Tue", L"Wed", L"Thu", L"Fri", L"Sat"
     };
 
-    RECT page = { rc.left + 4, rc.top + 4, rc.right - 4, rc.bottom - 4 };
+    int cx = (rc.left + rc.right) / 2 + (pressed ? 1 : 0);
+    int cy = (rc.top + rc.bottom) / 2 + (pressed ? 1 : 0);
+    RECT page = { cx - 15, cy - 18, cx + 15, cy + 18 };
+
+    RECT shadow = { page.left + 2, page.top + 2, page.right + 2, page.bottom + 2 };
+    FillSolidRect(hdc, shadow, MixColor(MixColor(th.iconTray.color, th.iconTray.colorTo, 0.5), RGB(0, 0, 0), 0.42));
     FillSolidRect(hdc, page, th.calPageBg);
 
-    RECT banner = { page.left, page.top, page.right, page.top + 12 };
+    RECT banner = { page.left, page.top, page.right, page.top + 10 };
     FillSolidRect(hdc, banner, th.calBannerBg);
 
     SetBkMode(hdc, TRANSPARENT);
@@ -1891,12 +2101,12 @@ static void DrawCalendarWidget(HDC hdc, AppState* app) {
 
     wchar_t dayNum[8]{};
     _snwprintf(dayNum, 8, L"%d", st.wDay);
-    RECT dayRc = { page.left, banner.bottom, page.right, page.bottom - 11 };
+    RECT dayRc = { page.left, banner.bottom, page.right, page.bottom - 10 };
     SetTextColor(hdc, th.calPageText);
     SelectObject(hdc, app->hFontCalDay);
     DrawTextW(hdc, dayNum, -1, &dayRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    RECT wkRc = { page.left, page.bottom - 12, page.right, page.bottom - 1 };
+    RECT wkRc = { page.left, page.bottom - 11, page.right, page.bottom - 1 };
     SetTextColor(hdc, MixColor(th.calPageText, th.calPageBg, 0.35));
     SelectObject(hdc, app->hFontSmall);
     DrawTextW(hdc, days[st.wDayOfWeek % 7], -1, &wkRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1920,10 +2130,45 @@ static void DrawLockIcon(HDC hdc, const RECT& rc, COLORREF fg) {
     DeleteObject(br);
 }
 
+static void DrawExitIcon(HDC hdc, const RECT& rc, COLORREF fg, bool pressed) {
+    int off = pressed ? 1 : 0;
+    int cx = (rc.left + rc.right) / 2 + off;
+    int cy = (rc.top + rc.bottom) / 2 + off;
+
+    // Open doorway frame on the left
+    HPEN doorPen = CreatePen(PS_SOLID, 1, fg);
+    HGDIOBJ oldPen = SelectObject(hdc, doorPen);
+    MoveToEx(hdc, cx + 1, cy - 6, nullptr);
+    LineTo(hdc, cx - 5, cy - 6);
+    LineTo(hdc, cx - 5, cy + 6);
+    LineTo(hdc, cx + 2, cy + 6);
+    MoveToEx(hdc, cx - 4, cy - 5, nullptr);
+    LineTo(hdc, cx - 4, cy + 6);
+
+    // Exit arrow pointing right out of the doorway
+    COLORREF arrowCol = RGB(166, 36, 44);
+    HPEN arrowPen = CreatePen(PS_SOLID, 2, arrowCol);
+    SelectObject(hdc, arrowPen);
+    MoveToEx(hdc, cx - 1, cy, nullptr);
+    LineTo(hdc, cx + 5, cy);
+
+    HPEN tipPen = CreatePen(PS_SOLID, 1, arrowCol);
+    SelectObject(hdc, tipPen);
+    MoveToEx(hdc, cx + 2, cy - 3, nullptr);
+    LineTo(hdc, cx + 6, cy + 1);
+    MoveToEx(hdc, cx + 2, cy + 3, nullptr);
+    LineTo(hdc, cx + 6, cy - 1);
+
+    SelectObject(hdc, oldPen);
+    DeleteObject(tipPen);
+    DeleteObject(arrowPen);
+    DeleteObject(doorPen);
+}
+
 static void DrawSwitchBlock(HDC hdc, AppState* app) {
     const ThemePalette& th = app->theme;
-    // Switch interior uses the bbLean-driven (or Windows accent) Switch surface
-    DrawStyledSurface(hdc, app->switchRect, th.switchWell, th.borderColor, false, true);
+    // CDE 1.0 grey Switch housing (keeps Lock, LED & Exit cleanly on grey CDE metal)
+    DrawStyledSurface(hdc, app->switchRect, th.panel, th.borderColor, false, true);
 
     bool lockPressed = (app->pressedTarget.zone == HitZone::LockBtn);
     DrawStyledSurface(hdc, app->lockRect, lockPressed ? th.buttonPressed : th.button,
@@ -1943,21 +2188,21 @@ static void DrawSwitchBlock(HDC hdc, AppState* app) {
         }
     }
 
-    // Circular Busy/Activity Light (Position 2, top-right)
+    // Crisp horizontal CDE Activity LED bar (Position 2, top-right)
     {
         int cx = (app->activityRect.left + app->activityRect.right) / 2;
         int cy = (app->activityRect.top + app->activityRect.bottom) / 2;
-        int r = 6;
-        HBRUSH ledBr = CreateSolidBrush(app->activityBusy ? th.ledOn : th.ledOff);
-        HPEN ledPen = CreatePen(PS_SOLID, 1, th.borderColor);
-        HGDIOBJ oldBr = SelectObject(hdc, ledBr);
-        HGDIOBJ oldPen = SelectObject(hdc, ledPen);
-        Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
-        SelectObject(hdc, oldPen);
-        SelectObject(hdc, oldBr);
-        DeleteObject(ledPen);
-        DeleteObject(ledBr);
+        RECT ledBox = { cx - 9, cy - 3, cx + 9, cy + 3 };
+        FillSolidRect(hdc, ledBox, app->activityBusy ? th.ledOn : th.ledOff);
+        DrawBevelEdge(hdc, ledBox, false, th.panel.color);
     }
+
+    // Tight recessed gutter behind the 2x2 workspace buttons only
+    RECT wsGridWell = {
+        app->wsRects[0].left - 2, app->wsRects[0].top - 2,
+        app->wsRects[3].right + 2, app->wsRects[3].bottom + 2
+    };
+    DrawStyledSurface(hdc, wsGridWell, th.switchWell, th.borderColor, true, true);
 
     SetBkMode(hdc, TRANSPARENT);
     SelectObject(hdc, app->hFontSmall);
@@ -1972,8 +2217,9 @@ static void DrawSwitchBlock(HDC hdc, AppState* app) {
             st.sunken = true;
         }
         COLORREF fg = isActive ? th.activeWsText : th.wsNormalText;
+        COLORREF border = isActive ? th.activeWsOutline : th.borderColor;
 
-        DrawStyledSurface(hdc, app->wsRects[i], st, th.borderColor, isActive || isPressed, true);
+        DrawStyledSurface(hdc, app->wsRects[i], st, border, isActive || isPressed, true);
 
         RECT textRc = app->wsRects[i];
         if (isActive || isPressed) OffsetRect(&textRc, 1, 1);
@@ -1984,11 +2230,7 @@ static void DrawSwitchBlock(HDC hdc, AppState* app) {
     bool exitPressed = (app->pressedTarget.zone == HitZone::ExitBtn);
     DrawStyledSurface(hdc, app->exitRect, exitPressed ? th.buttonPressed : th.button,
                       th.borderColor, exitPressed, true);
-    RECT exRc = app->exitRect;
-    if (exitPressed) OffsetRect(&exRc, 1, 1);
-    SetTextColor(hdc, th.panelText);
-    SelectObject(hdc, app->hFontSmall);
-    DrawTextW(hdc, L"EXIT", -1, &exRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawExitIcon(hdc, app->exitRect, th.panelText, exitPressed);
 }
 
 static void DrawIconSlot(HDC hdc, AppState* app, int side, int index) {
@@ -2000,40 +2242,31 @@ static void DrawIconSlot(HDC hdc, AppState* app, int side, int index) {
     HitTarget arrowTgt{ HitZone::SlotArrow, side, index };
     HitTarget iconTgt{ HitZone::SlotIcon, side, index };
 
-    if (slot.hasSubpanel) {
-        bool isSubOpen = IsSubpanelOpen(slot);
-        bool arrowPressed = (app->pressedTarget == arrowTgt) || isSubOpen;
-        DrawStyledSurface(hdc, slot.arrowRect, arrowPressed ? th.buttonPressed : th.button,
-                          th.borderColor, arrowPressed, true);
+    bool isSubOpen = slot.hasSubpanel && IsSubpanelOpen(slot);
+    bool arrowPressed = (app->pressedTarget == arrowTgt) || isSubOpen;
+    bool arrowHover = (app->hoverTarget == arrowTgt);
+    DrawTopTabCell(hdc, slot.arrowRect, th, slot.hasSubpanel, isSubOpen, arrowPressed, arrowHover);
 
-        int acx = (slot.arrowRect.left + slot.arrowRect.right) / 2;
-        int acy = (slot.arrowRect.top + slot.arrowRect.bottom) / 2;
-        DrawTriangle(hdc, acx, acy, !isSubOpen, th.panelText);
-    } else {
-        DrawStyledSurface(hdc, slot.arrowRect, th.panel, th.borderColor, false, true);
-    }
-
+    // Icon control sits completely FLAT on the continuous tray; subtle bevel appears only on hover or click
     bool iconPressed = (app->pressedTarget == iconTgt);
     bool iconHover = (app->hoverTarget == iconTgt);
-    SurfaceStyle st = iconPressed ? th.buttonPressed : th.button;
-    if (iconHover && !iconPressed) {
-        COLORREF target = RGB(255, 255, 255);
-        st.color = MixColor(st.color, target, 0.14);
-        st.colorTo = MixColor(st.colorTo, target, 0.14);
+    COLORREF trayMid = MixColor(th.iconTray.color, th.iconTray.colorTo, 0.5);
+    if (iconPressed) {
+        DrawBevelEdge(hdc, slot.iconRect, false, trayMid);
+    } else if (iconHover) {
+        DrawBevelEdge(hdc, slot.iconRect, true, MixColor(trayMid, RGB(255, 255, 255), 0.14));
     }
-    DrawStyledSurface(hdc, slot.iconRect, st, th.borderColor, iconPressed, true);
 
     if (slot.primary.hIcon32) {
         int ix = slot.iconRect.left + (slot.iconRect.right - slot.iconRect.left - 32) / 2 + (iconPressed ? 1 : 0);
         int iy = slot.iconRect.top + (slot.iconRect.bottom - slot.iconRect.top - 32) / 2 + (iconPressed ? 1 : 0);
         DrawIconEx(hdc, ix, iy, slot.primary.hIcon32, 32, 32, 0, nullptr, DI_NORMAL);
-    } else {
+    } else if (!slot.primary.label.empty()) {
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, MixColor(th.panelText, th.button.color, 0.42));
+        SetTextColor(hdc, th.trayText);
         SelectObject(hdc, app->hFontSmall);
         RECT tr = slot.iconRect;
-        DrawTextW(hdc, slot.primary.label.empty() ? L"Drop" : slot.primary.label.c_str(),
-                  -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextW(hdc, slot.primary.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 }
 
@@ -2046,13 +2279,24 @@ static void PaintMainPanel(HWND hwnd, AppState* app) {
     HBITMAP hbm = CreateCompatibleBitmap(hdcScreen, pw, PANEL_HEIGHT);
     HGDIOBJ oldBmp = SelectObject(hdc, hbm);
 
+    const ThemePalette& th = app->theme;
     RECT full = { 0, 0, pw, PANEL_HEIGHT };
-    DrawStyledSurface(hdc, full, app->theme.panel, app->theme.borderColor, false, true);
+    DrawStyledSurface(hdc, full, th.panel, th.borderColor, false, true);
 
     RECT leftHandle = { 1, 1, HANDLE_WIDTH, PANEL_HEIGHT - 1 };
     RECT rightHandle = { pw - HANDLE_WIDTH, 1, pw - 1, PANEL_HEIGHT - 1 };
     DrawHandle(hdc, app, leftHandle, true);
     DrawHandle(hdc, app, rightHandle, false);
+
+    // Top tab header cells above Clock and Calendar (matching Solaris CDE 1.0 strip)
+    DrawTopTabCell(hdc, app->clockHeaderRect, th, false, false, false, false);
+    DrawTopTabCell(hdc, app->calHeaderRect, th, false, false, false, false);
+
+    // Continuous flat icon trays (CDE 1.0 azzurro-slate or bbLean toolbar theme)
+    DrawStyledSurface(hdc, app->leftTrayRect, th.iconTray, th.borderColor, true, true);
+    if (!app->rightSlots.empty()) {
+        DrawStyledSurface(hdc, app->rightTrayRect, th.iconTray, th.borderColor, true, true);
+    }
 
     DrawClockWidget(hdc, app);
     DrawCalendarWidget(hdc, app);
@@ -2406,7 +2650,7 @@ static LRESULT CALLBACK RenameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
         st = reinterpret_cast<RenameDlgState*>(cs->lpCreateParams);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
-        return TRUE;
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
     if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
@@ -2815,7 +3059,7 @@ static void ShowSwitchBlankContextMenu(AppState* app, POINT screenPt) {
 
 static void CenterPanelBottom(AppState* app) {
     app->anchorBottomCenter = true;
-    GetBottomCenterPosition(app->panelWidth, app->posX, app->posY);
+    GetBottomCenterPosition(app->hwndMain, app->panelWidth, app->posX, app->posY);
     SetWindowPos(app->hwndMain, nullptr, app->posX, app->posY, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     RepositionOpenSubpanels(app);
     SaveConfig(app);
@@ -2875,7 +3119,7 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-        return TRUE;
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
     if (!app) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
@@ -3106,7 +3350,7 @@ static LRESULT CALLBACK CalendarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-        return TRUE;
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
     if (!app) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
@@ -3140,7 +3384,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         app = reinterpret_cast<AppState*>(cs->lpCreateParams);
         app->hwndMain = hwnd;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
-        return TRUE;
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
     if (!app) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
@@ -3320,7 +3564,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             app->posX = wr.left;
             app->posY = wr.top;
             int bcX = 0, bcY = 0;
-            GetBottomCenterPosition(app->panelWidth, bcX, bcY);
+            GetBottomCenterPosition(hwnd, app->panelWidth, bcX, bcY);
             if (std::abs(wr.left - bcX) > 4 || std::abs(wr.top - bcY) > 4) {
                 app->anchorBottomCenter = false;
             }
@@ -3674,15 +3918,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     if (app.anchorBottomCenter ||
         app.posX < vLeft || app.posX > vLeft + vW - 40 ||
         app.posY < vTop  || app.posY > vTop + vH - 40) {
-        GetBottomCenterPosition(app.panelWidth, app.posX, app.posY);
+        GetBottomCenterPosition(nullptr, app.panelWidth, app.posX, app.posY);
     }
 
     app.theme = BuildWindowsTheme();
     RebuildFonts(&app);
 
-    // Borderless normal window (WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU) WITHOUT WS_EX_TOOLWINDOW
+    // Borderless normal window with WS_EX_APPWINDOW so bbLeanBar displays "bbFrontPanel" cleanly
     HWND hwndMain = CreateWindowExW(
-        0,
+        WS_EX_APPWINDOW,
         L"bbFrontPanelClass",
         L"bbFrontPanel",
         WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
@@ -3690,6 +3934,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
         nullptr, nullptr, hInst, &app
     );
     if (!hwndMain) return 1;
+    SetWindowTextW(hwndMain, L"bbFrontPanel");
 
     app.hwndCal = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
