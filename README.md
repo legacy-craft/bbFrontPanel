@@ -36,7 +36,7 @@ You do not need a local compiler to use **bbFrontPanel**. Every push to `main`/`
 
 1. Open the **Actions** tab in this repository.
 2. Select the latest **Build bbFrontPanel (Windows x64)** workflow run.
-3. Download the **`bbFrontPanel-win64`** artifact (or grab the release binary directly from **Releases** for tagged versions).
+3. Download the **`bbFrontPanel-v...-win64`** artifact (or grab the release archive directly from **Releases** for tagged versions).
 
 To trigger an automated GitHub Release:
 ```bash
