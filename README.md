@@ -10,22 +10,23 @@ Written in **C++17** using **pure Win32 APIs** (`windows.h`, `shellapi.h`, `psap
 
 - **Native bbLean x64 Integration**
   - Automatically detects `BlackboxClass`, registers via `BB_REGISTERMESSAGE`, and sets itself sticky across all virtual workspaces (`BB_SETSTICKY`).
-  - Inherits the active bbLean style dynamically by reading `blackbox.rc` (`session.styleFile`) and parsing colors, gradients, borders, button states, fonts, and workspace names—updating live on `BB_RECONFIGURE`.
-  - Connects the 4 central Switch workspace buttons to bbLean virtual workspaces (`BB_WORKSPACE` and `WM_COPYDATA` Bro@m `@BBCore.Workspace1..4`).
+  - Keeps the classic permanent CDE neutral grey chassis (`#aeb2c3`) and subpanels while styling the central **Switch** block (workspace buttons, active button, and container) and calendar banner from the active bbLean style (`blackbox.rc` `session.styleFile`)—updating live on `BB_RECONFIGURE`.
+  - Connects the 4 fixed central Switch workspace buttons (`2×2`) to bbLean virtual workspaces (`BB_WORKSPACE` and `WM_COPYDATA` Bro@m `@BBCore.Workspace1..4`) and bidirectionally syncs `session.screen0.workspaceNames` in `blackbox.rc` (updating live when edited in bbLean or writing back + broadcasting `@BBCore.Reconfigure` when renamed from `bbFrontPanel`).
 - **Native Windows Fallback**
-  - When bbLean is not active, automatically adapts to the **Windows native theme** (Light/Dark mode, DWM accent color, system colors/fonts, and live updates on `WM_SYSCOLORCHANGE` / `WM_SETTINGCHANGE`).
-  - Manages the **4 native Windows Virtual Desktops** (`Win + Ctrl + Left/Right` synced with the active virtual desktop).
-- **Normal Window Behavior**
+  - When bbLean is not active, retains the classic CDE grey frame and uses the **Windows DWM accent color** and system font for the central Switch block and calendar banner (live updates on `WM_SYSCOLORCHANGE` / `WM_SETTINGCHANGE`).
+  - Manages the **4 native Windows Virtual Desktops** (`Win + Ctrl + Left/Right` synced with the active virtual desktop) with local workspace name persistence in `bbFrontPanel.ini`.
+- **Normal Window Behavior & Positioning**
   - Borderless window (`WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU`) without `WS_EX_TOOLWINDOW`, handled as a normal minimizable window by bbLean and the Windows taskbar.
-  - Left handle window menu button (`[-]`), right handle minimize button (`[.]`, `SW_MINIMIZE`), and draggable move grips with window position persistence in `bbFrontPanel.ini`.
-- **CDE Front Panel Layout & Subpanels**
-  - Analog + digital clock and clickable date widget with an interactive monthly calendar popup.
-  - Variable number of icon slots (defaults to the Solaris 7 CDE 3 left + 5 right layout), dynamically resizable via right-click (**Add Icon**, **Delete Icon**, **Move Left/Right**, **Add/Delete Subpanel**).
-  - Upper toggle tab on each slot opening a vertical **Subpanel** with a top **Install Icon** drag-and-drop cell, item launching, **Promote to Front Panel**, **Rename...**, **Move Up/Down**, and **Delete**.
+  - Supports **Anchor Bottom-Center** (auto-recentering when adding/removing slots or changing display/work-area) as well as **free positioning** via draggable grips (persisted in `bbFrontPanel.ini`).
+  - Left handle window menu button (`[-]`), right handle minimize button (`[.]`, `SW_MINIMIZE`), and **Restore Front Panel...** (also accessible via `--restore` / `--reset`).
+- **Compact CDE 1.2 Layout & Persistent Subpanels**
+  - Crisp **32×32** desktop icon slots (`64px` panel height) with analog + digital clock and clickable date widget opening an interactive monthly calendar popup.
+  - Variable number of icon slots (defaults to the Solaris CDE 3 left + 5 right layout), dynamically editable via right-click (**Add Icon**, **Delete Icon**, **Move Left/Right**, **Add/Delete Subpanel**).
+  - Multiple independent **Subpanels** can remain open simultaneously after launching programs until closed (`▼` toggle tab or `[-]` close button); the top subpanel item automatically mirrors the Front Panel slot icon and supports **Install Icon**, **Promote to Front Panel**, **Rename...**, **Move Up/Down**, and **Delete**.
   - Central **Switch** block with Lock (`LockWorkStation`), Busy indicator LED, optional custom shortcut in Position 3 (Blank by default), 2×2 renamable workspace grid, and `EXIT` button.
 - **Hybrid Windows + WSLg Drag & Drop**
   - Supports dragging and dropping `.exe` binaries, `.lnk` shortcuts (including WSLg Linux Start Menu shortcuts), and files/scripts under `\\wsl.localhost\...` (automatically launched via `wsl.exe`).
-  - Extracts real program icons and saves all configuration to `bbFrontPanel.ini`.
+  - Extracts real 32×32 and 16×16 program icons and saves all configuration to `bbFrontPanel.ini`.
 
 ---
 
