@@ -59,8 +59,8 @@
 // Blackbox for Windows (bbLean) Message Constants
 // ---------------------------------------------------------------------------
 static constexpr UINT BB_RECONFIGURE       = 10103;
-static constexpr UINT BB_WORKSPACE         = 10303;
-static constexpr UINT BB_DESKTOPINFO       = 10306;
+static constexpr UINT BB_WORKSPACE         = 10505;
+static constexpr UINT BB_DESKTOPINFO       = 10501;
 static constexpr UINT BB_BROADCAST         = 10901;
 
 static constexpr WPARAM BBWS_SWITCHTODESK  = 4;
@@ -69,7 +69,11 @@ static constexpr WPARAM BBWS_SWITCHTODESK  = 4;
 enum {
     IDM_RELOAD_THEME = 1001,
     IDM_ADD_ICON_LEFT,
+    IDM_DEL_ICON_LEFT,
     IDM_ADD_ICON_RIGHT,
+    IDM_DEL_ICON_RIGHT,
+    IDM_TOGGLE_CDE_THEME,
+    IDM_SHOW_WINDOW_SYSMENU,
     IDM_MINIMIZE_PANEL,
     IDM_RESET_POS,
     IDM_RESTORE_PANEL,
@@ -238,6 +242,7 @@ struct AppState {
     bool anchorBottomCenter = true;
     int panelWidth = 675;
     int activeWorkspace = 0; // 0..3
+    bool useCdeColors = true;
     std::wstring wsNames[4] = { L"One", L"Two", L"Three", L"Four" };
     std::wstring customWsNames[4] = { L"One", L"Two", L"Three", L"Four" };
 
@@ -585,6 +590,45 @@ static COLORREF AutoContrastText(COLORREF bg) {
     return (ColorLuminance(bg) > 136) ? RGB(16, 18, 24) : RGB(246, 248, 252);
 }
 
+static ThemePalette BuildCdeClassicTheme() {
+    ThemePalette t{};
+    t.usingBBLean = false;
+    InitPermanentCdeGrey(t);
+
+    t.fontName = L"Segoe UI";
+
+    // Authentic Solaris CDE monochrome neutral grey icon tray per Oracle guide
+    COLORREF cdeGreyTray = RGB(174, 178, 195);
+    t.iconTray = { cdeGreyTray, cdeGreyTray, false, false, true, true };
+    t.trayText = RGB(18, 20, 26);
+
+    // Switch well: darker sunken neutral grey groove
+    COLORREF wellC = RGB(148, 152, 170);
+    t.switchWell = { wellC, wellC, false, false, true, false };
+
+    // Workspace buttons: beveled neutral grey with dark labels
+    COLORREF wsBtn = RGB(174, 178, 195);
+    t.wsNormal = { wsBtn, wsBtn, false, false, false, false };
+    t.wsNormalText = RGB(18, 20, 26);
+
+    // Active workspace: darker sunken neutral grey with dark outline
+    COLORREF wsActive = RGB(138, 142, 160);
+    t.activeWs = { wsActive, wsActive, false, false, true, false };
+    t.activeWsText = RGB(18, 20, 26);
+    t.activeWsOutline = RGB(70, 74, 86);
+
+    // Calendar widget
+    t.calBannerBg = RGB(148, 152, 170);
+    t.calBannerText = RGB(18, 20, 26);
+    t.calPageBg = RGB(246, 247, 250);
+    t.calPageText = RGB(20, 22, 30);
+
+    // Clock widget
+    t.clockFaceBg = RGB(188, 192, 206);
+    t.clockHands = RGB(20, 22, 28);
+    return t;
+}
+
 static ThemePalette BuildWindowsTheme() {
     ThemePalette t{};
     t.usingBBLean = false;
@@ -705,9 +749,15 @@ static bool SendBBBroam(HWND hBB, HWND hwndSelf, const char* broam) {
     cds.cbData = static_cast<DWORD>(std::strlen(broam) + 1);
     cds.lpData = const_cast<char*>(broam);
     DWORD_PTR res = 0;
-    LRESULT ok = SendMessageTimeoutW(hBB, WM_COPYDATA, reinterpret_cast<WPARAM>(hwndSelf), reinterpret_cast<LPARAM>(&cds),
-                                     SMTO_ABORTIFHUNG | SMTO_NORMAL, 500, &res);
-    return (ok != 0);
+    LRESULT ok1 = SendMessageTimeoutW(hBB, WM_COPYDATA, reinterpret_cast<WPARAM>(hwndSelf), reinterpret_cast<LPARAM>(&cds),
+                                      SMTO_ABORTIFHUNG | SMTO_NORMAL, 500, &res);
+    COPYDATASTRUCT cds0{};
+    cds0.dwData = 0;
+    cds0.cbData = cds.cbData;
+    cds0.lpData = cds.lpData;
+    LRESULT ok2 = SendMessageTimeoutW(hBB, WM_COPYDATA, reinterpret_cast<WPARAM>(hwndSelf), reinterpret_cast<LPARAM>(&cds0),
+                                      SMTO_ABORTIFHUNG | SMTO_NORMAL, 500, &res);
+    return (ok1 != 0 || ok2 != 0);
 }
 
 static bool GetBBLeanRcPath(HWND hBB, std::wstring& outDir, std::wstring& outRcPath) {
@@ -796,12 +846,31 @@ static bool ReadBBLeanWorkspaceNamesFromRcText(const std::string& rcContent, std
     return false;
 }
 
+static std::wstring FormatWorkspaceButtonName(const std::wstring& raw, int index) {
+    if (raw.empty()) {
+        static const wchar_t* defNames[4] = { L"One", L"Two", L"Three", L"Four" };
+        return (index >= 0 && index < 4) ? defNames[index] : L"WS";
+    }
+    if (_wcsnicmp(raw.c_str(), L"Workspace ", 10) == 0) {
+        int num = _wtoi(raw.c_str() + 10);
+        if (num >= 1 && num <= 4) {
+            static const wchar_t* defNames[4] = { L"One", L"Two", L"Three", L"Four" };
+            return defNames[num - 1];
+        }
+        return L"WS " + raw.substr(10);
+    }
+    if (_wcsnicmp(raw.c_str(), L"Desktop ", 8) == 0) {
+        return L"WS " + raw.substr(8);
+    }
+    return raw;
+}
+
 static bool ReadBBLeanWorkspaceNamesFromDir(const std::wstring& bbDir, const std::string& primaryRcContent,
                                              std::wstring outNames[4]) {
-    outNames[0] = L"Workspace 1";
-    outNames[1] = L"Workspace 2";
-    outNames[2] = L"Workspace 3";
-    outNames[3] = L"Workspace 4";
+    outNames[0] = L"One";
+    outNames[1] = L"Two";
+    outNames[2] = L"Three";
+    outNames[3] = L"Four";
 
     if (!primaryRcContent.empty() && ReadBBLeanWorkspaceNamesFromRcText(primaryRcContent, outNames)) {
         return true;
@@ -837,6 +906,7 @@ static void SyncBBLeanWorkspaceNamesFromRc(AppState* app, bool force) {
     ReadBBLeanWorkspaceNamesFromDir(bbDir, rcContent, nextNames);
 
     bool changed = false;
+    WritePrivateProfileStringW(L"Window", L"UseCdeColors", app->useCdeColors ? L"1" : L"0", ini);
     for (int i = 0; i < 4; ++i) {
         if (app->wsNames[i] != nextNames[i]) {
             app->wsNames[i] = nextNames[i];
@@ -1166,13 +1236,17 @@ static void RebuildFonts(AppState* app) {
 }
 
 static void RefreshTheme(AppState* app) {
-    ThemePalette next = BuildWindowsTheme();
+    ThemePalette next{};
+    bool bbLoaded = false;
     if (app->hBB && IsWindow(app->hBB)) {
         ThemePalette bbTheme{};
         if (ReadBBLeanStyle(app->hBB, app, bbTheme)) {
             next = bbTheme;
+            bbLoaded = true;
         }
-    } else {
+    }
+    if (!bbLoaded) {
+        next = app->useCdeColors ? BuildCdeClassicTheme() : BuildWindowsTheme();
         for (int i = 0; i < 4; ++i) {
             app->wsNames[i] = app->customWsNames[i];
         }
@@ -1384,29 +1458,16 @@ static void LaunchTarget(AppState* app, const LaunchItem& item) {
 // INI Configuration Persistence (bbFrontPanel.ini)
 // ---------------------------------------------------------------------------
 static void LoadDefaultsIfEmpty(AppState* app) {
-    wchar_t winDir[MAX_PATH]{};
-    wchar_t sysDir[MAX_PATH]{};
-    GetWindowsDirectoryW(winDir, MAX_PATH);
-    GetSystemDirectoryW(sysDir, MAX_PATH);
-
     app->leftSlots.clear();
     app->rightSlots.clear();
 
-    // Original Solaris 7/8 CDE defaults: 3 left slots + 5 right slots
+    // Solaris CDE defaults: 3 left slots + 5 right slots, completely empty
+    // User populates applications themselves (no auto-launched explorer.exe)
     app->leftSlots.resize(3);
     app->rightSlots.resize(5);
 
     app->leftSlots[0].hasSubpanel = true;
-    app->leftSlots[0].primary.label = L"Files";
-    app->leftSlots[0].primary.path = std::wstring(winDir) + L"\\explorer.exe";
-    PopulateItemIcons(app->leftSlots[0].primary);
-    EnsurePrimaryAtSubZero(&app->leftSlots[0], true);
-
     app->leftSlots[1].hasSubpanel = true;
-    app->leftSlots[1].primary.label = L"Notepad";
-    app->leftSlots[1].primary.path = std::wstring(sysDir) + L"\\notepad.exe";
-    PopulateItemIcons(app->leftSlots[1].primary);
-    EnsurePrimaryAtSubZero(&app->leftSlots[1], true);
 }
 
 static void SaveSlotIniSection(const wchar_t* ini, const wchar_t* sec, const MainSlot& slot) {
@@ -1511,6 +1572,7 @@ static void LoadConfig(AppState* app) {
         app->posY = GetPrivateProfileIntW(L"Window", L"PosY", -1, ini);
         int defAnchor = (app->posX < 0 || app->posY < 0) ? 1 : 0;
         app->anchorBottomCenter = (GetPrivateProfileIntW(L"Window", L"AnchorBottomCenter", defAnchor, ini) != 0);
+        app->useCdeColors = (GetPrivateProfileIntW(L"Window", L"UseCdeColors", 1, ini) != 0);
         app->activeWorkspace = std::max(0, std::min(3, static_cast<int>(
             GetPrivateProfileIntW(L"Window", L"ActiveWorkspace", 0, ini))));
 
@@ -1567,6 +1629,13 @@ static void LoadConfig(AppState* app) {
                 LoadSlotIniSection(ini, sec, app->rightSlots[static_cast<size_t>(s)]);
             }
         }
+        for (auto& s : app->leftSlots) {
+            if (s.primary.label == L"Files" && ToLowerW(s.primary.path).find(L"explorer.exe") != std::wstring::npos) {
+                FreeLaunchItemIcons(s.primary);
+                s.primary.label.clear();
+                s.primary.path.clear();
+            }
+        }
     } else {
         LoadDefaultsIfEmpty(app);
         SaveConfig(app);
@@ -1619,15 +1688,51 @@ static void SimulateWinCtrlArrow(bool rightArrow, int steps) {
     }
 }
 
+static void SimulateWinNumber(int number1to4) {
+    if (number1to4 < 1 || number1to4 > 4) return;
+    WORD vk = static_cast<WORD>('0' + number1to4);
+    INPUT inputs[4]{};
+    inputs[0].type = INPUT_KEYBOARD; inputs[0].ki.wVk = VK_LWIN;
+    inputs[1].type = INPUT_KEYBOARD; inputs[1].ki.wVk = vk;
+    inputs[2].type = INPUT_KEYBOARD; inputs[2].ki.wVk = vk;     inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    inputs[3].type = INPUT_KEYBOARD; inputs[3].ki.wVk = VK_LWIN; inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(4, inputs, sizeof(INPUT));
+}
+
 static void SwitchWorkspace(AppState* app, int targetIdx) {
     if (targetIdx < 0 || targetIdx > 3) return;
     TriggerActivityLed(app);
 
     if (app->hBB && IsWindow(app->hBB)) {
-        char broam[64]{};
-        std::snprintf(broam, sizeof(broam), "@BBCore.SwitchToWorkspace %d", targetIdx + 1);
-        SendBBBroam(app->hBB, app->hwndMain, broam);
+        int desk1 = targetIdx + 1; // 1-based (1..4)
+        char cmd1[64]{}, cmd2[64]{}, cmd3[64]{}, cmd4[64]{}, cmd5[64]{};
+        std::snprintf(cmd1, sizeof(cmd1), "@BBCore.SwitchToWorkspace_%d", desk1);
+        std::snprintf(cmd2, sizeof(cmd2), "@BBCore.SwitchToWorkspace %d", desk1);
+        std::snprintf(cmd3, sizeof(cmd3), "SwitchToWorkspace %d", desk1);
+        std::snprintf(cmd4, sizeof(cmd4), "@BBCore.Workspace%d", desk1);
+        std::snprintf(cmd5, sizeof(cmd5), "Workspace%d", desk1);
+
+        SendBBBroam(app->hBB, app->hwndMain, cmd1);
+        SendBBBroam(app->hBB, app->hwndMain, cmd2);
+        SendBBBroam(app->hBB, app->hwndMain, cmd3);
+        SendBBBroam(app->hBB, app->hwndMain, cmd4);
+        SendBBBroam(app->hBB, app->hwndMain, cmd5);
+
         PostMessageW(app->hBB, BB_WORKSPACE, BBWS_SWITCHTODESK, static_cast<LPARAM>(targetIdx));
+        PostMessageW(app->hBB, BB_WORKSPACE, static_cast<WPARAM>(targetIdx), 0);
+
+        HWND hKeys = FindWindowW(L"BBKeys", nullptr);
+        if (hKeys && IsWindow(hKeys)) {
+            SendBBBroam(hKeys, app->hwndMain, cmd1);
+            SendBBBroam(hKeys, app->hwndMain, cmd4);
+        }
+        HWND hBar = FindWindowW(L"BBLeanBar", nullptr);
+        if (hBar && IsWindow(hBar)) {
+            PostMessageW(hBar, BB_WORKSPACE, BBWS_SWITCHTODESK, static_cast<LPARAM>(targetIdx));
+            PostMessageW(hBar, BB_WORKSPACE, static_cast<WPARAM>(targetIdx), 0);
+        }
+
+        SimulateWinNumber(desk1);
         app->activeWorkspace = targetIdx;
     } else {
         int realCur = app->activeWorkspace;
@@ -2224,7 +2329,8 @@ static void DrawSwitchBlock(HDC hdc, AppState* app) {
         RECT textRc = app->wsRects[i];
         if (isActive || isPressed) OffsetRect(&textRc, 1, 1);
         SetTextColor(hdc, fg);
-        DrawTextW(hdc, app->wsNames[i].c_str(), -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        std::wstring displayName = FormatWorkspaceButtonName(app->wsNames[i], i);
+        DrawTextW(hdc, displayName.c_str(), -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     bool exitPressed = (app->pressedTarget.zone == HitZone::ExitBtn);
@@ -2247,7 +2353,20 @@ static void DrawIconSlot(HDC hdc, AppState* app, int side, int index) {
     bool arrowHover = (app->hoverTarget == arrowTgt);
     DrawTopTabCell(hdc, slot.arrowRect, th, slot.hasSubpanel, isSubOpen, arrowPressed, arrowHover);
 
-    // Icon control sits completely FLAT on the continuous tray; subtle bevel appears only on hover or click
+    // Subtle vertical separator groove between slots on the tray
+    int divX = slot.iconRect.right + 1;
+    HPEN pDark = CreatePen(PS_SOLID, 1, MixColor(th.iconTray.color, RGB(0, 0, 0), 0.32));
+    HPEN pLight = CreatePen(PS_SOLID, 1, MixColor(th.iconTray.color, RGB(255, 255, 255), 0.22));
+    HGDIOBJ oldPen = SelectObject(hdc, pDark);
+    MoveToEx(hdc, divX, app->leftTrayRect.top + 1, nullptr);
+    LineTo(hdc, divX, app->leftTrayRect.bottom - 1);
+    SelectObject(hdc, pLight);
+    MoveToEx(hdc, divX + 1, app->leftTrayRect.top + 1, nullptr);
+    LineTo(hdc, divX + 1, app->leftTrayRect.bottom - 1);
+    SelectObject(hdc, oldPen);
+    DeleteObject(pDark);
+    DeleteObject(pLight);
+
     bool iconPressed = (app->pressedTarget == iconTgt);
     bool iconHover = (app->hoverTarget == iconTgt);
     COLORREF trayMid = MixColor(th.iconTray.color, th.iconTray.colorTo, 0.5);
@@ -2267,6 +2386,12 @@ static void DrawIconSlot(HDC hdc, AppState* app, int side, int index) {
         SelectObject(hdc, app->hFontSmall);
         RECT tr = slot.iconRect;
         DrawTextW(hdc, slot.primary.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        // Subtle 34x34 recessed socket for empty slot
+        int cx = (slot.iconRect.left + slot.iconRect.right) / 2;
+        int cy = (slot.iconRect.top + slot.iconRect.bottom) / 2;
+        RECT socket = { cx - 17, cy - 17, cx + 17, cy + 17 };
+        DrawBevelEdge(hdc, socket, false, MixColor(th.iconTray.color, th.iconTray.colorTo, 0.5));
     }
 }
 
@@ -2970,18 +3095,66 @@ static HitTarget HitTestMain(AppState* app, POINT pt) {
     return {};
 }
 
+static void ShowSystemMenu(HWND hwnd, POINT pt) {
+    HMENU hSys = GetSystemMenu(hwnd, FALSE);
+    if (!hSys) return;
+    SetForegroundWindow(hwnd);
+    int cmd = TrackPopupMenu(hSys, TPM_LEFTBUTTON | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                             pt.x, pt.y, 0, hwnd, nullptr);
+    if (cmd > 0) {
+        PostMessageW(hwnd, WM_SYSCOMMAND, static_cast<WPARAM>(cmd), MAKELPARAM(pt.x, pt.y));
+    }
+}
+
+static void TriggerShutdownDialog(HWND hwndOwner) {
+    HMODULE hShell = LoadLibraryW(L"shell32.dll");
+    if (hShell) {
+        typedef DWORD (WINAPI* PFN_SHShutDownDialog)(HWND);
+        auto pfn = reinterpret_cast<PFN_SHShutDownDialog>(GetProcAddress(hShell, MAKEINTRESOURCEA(60)));
+        if (pfn) {
+            pfn(hwndOwner);
+            FreeLibrary(hShell);
+            return;
+        }
+        FreeLibrary(hShell);
+    }
+    HWND hProgman = FindWindowW(L"Progman", nullptr);
+    if (hProgman && IsWindow(hProgman)) {
+        PostMessageW(hProgman, WM_CLOSE, 0, 0);
+        return;
+    }
+    HWND hTray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (hTray && IsWindow(hTray)) {
+        PostMessageW(hTray, WM_CLOSE, 0, 0);
+        return;
+    }
+    ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/i", nullptr, SW_SHOW);
+}
+
 static void ShowMainContextMenu(AppState* app, POINT screenPt) {
     HMENU hMenu = CreatePopupMenu();
+
+    AppendMenuW(hMenu, MF_STRING, IDM_SHOW_WINDOW_SYSMENU, L"Window System Menu (bbLean Sticky)...");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
+    AppendMenuW(hMenu, MF_STRING | (app->useCdeColors ? MF_CHECKED : 0),
+                IDM_TOGGLE_CDE_THEME, L"Classic CDE 1.0 Palette (Grey & Azzurro)");
     const wchar_t* themeLabel = app->theme.usingBBLean
-        ? L"Reload Style (bbLean Active)"
-        : L"Reload Style (Windows Theme)";
+        ? L"Reload bbLean Style"
+        : L"Reload Theme";
     AppendMenuW(hMenu, MF_STRING, IDM_RELOAD_THEME, themeLabel);
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
     AppendMenuW(hMenu, MF_STRING | (static_cast<int>(app->leftSlots.size()) >= MAX_SLOTS_PER_SIDE ? MF_GRAYED : 0),
                 IDM_ADD_ICON_LEFT, L"Add Icon (Left)");
+    AppendMenuW(hMenu, MF_STRING | (app->leftSlots.empty() ? MF_GRAYED : 0),
+                IDM_DEL_ICON_LEFT, L"Delete Icon (Left)");
     AppendMenuW(hMenu, MF_STRING | (static_cast<int>(app->rightSlots.size()) >= MAX_SLOTS_PER_SIDE ? MF_GRAYED : 0),
                 IDM_ADD_ICON_RIGHT, L"Add Icon (Right)");
+    AppendMenuW(hMenu, MF_STRING | (app->rightSlots.empty() ? MF_GRAYED : 0),
+                IDM_DEL_ICON_RIGHT, L"Delete Icon (Right)");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
     AppendMenuW(hMenu, MF_STRING, IDM_MINIMIZE_PANEL, L"Minimize");
     AppendMenuW(hMenu, MF_STRING | (app->anchorBottomCenter ? MF_CHECKED : 0),
                 IDM_RESET_POS, L"Anchor Bottom-Center");
@@ -3014,8 +3187,8 @@ static void ShowSlotContextMenu(AppState* app, int side, int slotIdx, POINT scre
     AppendMenuW(hMenu, MF_STRING | (slotIdx + 1 >= static_cast<int>(vec.size()) ? MF_GRAYED : 0),
                 IDM_SLOT_MOVE_RIGHT, L"Move Right");
     AppendMenuW(hMenu, MF_STRING | (static_cast<int>(vec.size()) >= MAX_SLOTS_PER_SIDE ? MF_GRAYED : 0),
-                IDM_SLOT_ADD_ICON, L"Add Icon");
-    AppendMenuW(hMenu, MF_STRING, IDM_SLOT_DELETE_ICON, L"Delete Icon");
+                IDM_SLOT_ADD_ICON, L"Add Slot");
+    AppendMenuW(hMenu, MF_STRING, IDM_SLOT_DELETE_ICON, L"Delete Slot");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, IDM_SLOT_SET_PROGRAM, L"Set Program...");
     AppendMenuW(hMenu, MF_STRING | (slot->primary.path.empty() ? MF_GRAYED : 0),
@@ -3522,9 +3695,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             InvalidateRect(hwnd, nullptr, FALSE);
 
             if (clicked.zone == HitZone::WinMenuBtn) {
-                POINT spt{ app->winMenuBtnRect.left, app->winMenuBtnRect.top };
+                POINT spt{ app->winMenuBtnRect.left, app->winMenuBtnRect.bottom };
                 ClientToScreen(hwnd, &spt);
-                ShowMainContextMenu(app, spt);
+                ShowSystemMenu(hwnd, spt);
             } else if (clicked.zone == HitZone::MinimizeBtn) {
                 CloseAllSubpanels(app);
                 ShowWindow(app->hwndCal, SW_HIDE);
@@ -3539,7 +3712,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     LaunchTarget(app, app->switchPos3);
                 }
             } else if (clicked.zone == HitZone::ExitBtn) {
-                DestroyWindow(hwnd);
+                TriggerShutdownDialog(hwnd);
             } else if (clicked.zone == HitZone::WsBtn) {
                 SwitchWorkspace(app, clicked.index);
             } else if (clicked.zone == HitZone::SlotArrow) {
@@ -3593,11 +3766,32 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     SyncBBLeanConnection(app);
                     RefreshTheme(app);
                     break;
+                case IDM_TOGGLE_CDE_THEME:
+                    app->useCdeColors = !app->useCdeColors;
+                    SaveConfig(app);
+                    RefreshTheme(app);
+                    break;
+                case IDM_SHOW_WINDOW_SYSMENU: {
+                    POINT pt{ app->winMenuBtnRect.left, app->winMenuBtnRect.bottom };
+                    ClientToScreen(hwnd, &pt);
+                    ShowSystemMenu(hwnd, pt);
+                    break;
+                }
                 case IDM_ADD_ICON_LEFT:
                     InsertSlotAt(app, 0, static_cast<int>(app->leftSlots.size()));
                     break;
+                case IDM_DEL_ICON_LEFT:
+                    if (!app->leftSlots.empty()) {
+                        DeleteSlotAt(app, 0, static_cast<int>(app->leftSlots.size()) - 1);
+                    }
+                    break;
                 case IDM_ADD_ICON_RIGHT:
                     InsertSlotAt(app, 1, static_cast<int>(app->rightSlots.size()));
+                    break;
+                case IDM_DEL_ICON_RIGHT:
+                    if (!app->rightSlots.empty()) {
+                        DeleteSlotAt(app, 1, static_cast<int>(app->rightSlots.size()) - 1);
+                    }
                     break;
                 case IDM_MINIMIZE_PANEL:
                     CloseAllSubpanels(app);
@@ -3771,13 +3965,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
         case WM_COPYDATA: {
             const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
-            if (cds && cds->dwData == BB_BROADCAST && cds->lpData && cds->cbData > 0) {
+            if (cds && (cds->dwData == BB_BROADCAST || cds->dwData == 0) && cds->lpData && cds->cbData > 0) {
                 std::string msgStr(static_cast<const char*>(cds->lpData), cds->cbData);
                 std::string low = ToLowerA(msgStr);
                 for (int i = 0; i < 4; ++i) {
-                    char target[32]{};
-                    std::snprintf(target, sizeof(target), "workspace%d", i + 1);
-                    if (low.find(target) != std::string::npos) {
+                    char target1[32]{}, target2[32]{};
+                    std::snprintf(target1, sizeof(target1), "workspace%d", i + 1);
+                    std::snprintf(target2, sizeof(target2), "switchtoworkspace_%d", i + 1);
+                    if (low.find(target1) != std::string::npos || low.find(target2) != std::string::npos) {
                         app->activeWorkspace = i;
                         InvalidateRect(hwnd, &app->switchRect, FALSE);
                         break;
@@ -3921,7 +4116,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
         GetBottomCenterPosition(nullptr, app.panelWidth, app.posX, app.posY);
     }
 
-    app.theme = BuildWindowsTheme();
+    app.theme = app.useCdeColors ? BuildCdeClassicTheme() : BuildWindowsTheme();
     RebuildFonts(&app);
 
     // Borderless normal window with WS_EX_APPWINDOW so bbLeanBar displays "bbFrontPanel" cleanly

@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "bbFrontPanel",
+  "description": "Solaris CDE Front Panel layout for Windows and bbLean",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
