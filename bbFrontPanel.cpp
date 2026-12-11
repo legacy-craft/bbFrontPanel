@@ -58,12 +58,9 @@
 // ---------------------------------------------------------------------------
 // Blackbox for Windows (bbLean) Message Constants
 // ---------------------------------------------------------------------------
-static constexpr UINT BB_REGISTERMESSAGE   = 10101;
-static constexpr UINT BB_UNREGISTERMESSAGE = 10102;
 static constexpr UINT BB_RECONFIGURE       = 10103;
 static constexpr UINT BB_WORKSPACE         = 10303;
 static constexpr UINT BB_DESKTOPINFO       = 10306;
-static constexpr UINT BB_SETSTICKY         = 10308;
 static constexpr UINT BB_BROADCAST         = 10901;
 
 static constexpr WPARAM BBWS_SWITCHTODESK  = 4;
@@ -223,10 +220,12 @@ struct AppState {
 
     HWND hBB = nullptr;
     bool bbRegistered = false;
-    UINT bbMessages[5] = { BB_RECONFIGURE, BB_WORKSPACE, BB_DESKTOPINFO, BB_BROADCAST, 0 };
     std::wstring bbRcPath;
     FILETIME bbRcLastWrite{};
     bool hasBbRcTime = false;
+    std::wstring bbStylePath;
+    FILETIME bbStyleLastWrite{};
+    bool hasBbStyleTime = false;
 
     ThemePalette theme{};
 
@@ -688,7 +687,9 @@ static void SendBBBroam(HWND hBB, HWND hwndSelf, const char* broam) {
     cds.dwData = BB_BROADCAST;
     cds.cbData = static_cast<DWORD>(std::strlen(broam) + 1);
     cds.lpData = const_cast<char*>(broam);
-    SendMessageW(hBB, WM_COPYDATA, reinterpret_cast<WPARAM>(hwndSelf), reinterpret_cast<LPARAM>(&cds));
+    DWORD_PTR res = 0;
+    SendMessageTimeoutW(hBB, WM_COPYDATA, reinterpret_cast<WPARAM>(hwndSelf), reinterpret_cast<LPARAM>(&cds),
+                        SMTO_ABORTIFHUNG | SMTO_NORMAL, 500, &res);
 }
 
 static bool GetBBLeanRcPath(HWND hBB, std::wstring& outDir, std::wstring& outRcPath) {
@@ -918,6 +919,13 @@ static bool ReadBBLeanStyle(HWND hBB, AppState* app, ThemePalette& out) {
     std::wstring stylePath = ResolveBBPath(bbDir, styleRel);
     std::string styleContent;
     if (!ReadFileBytes(stylePath, styleContent)) return false;
+
+    app->bbStylePath = stylePath;
+    WIN32_FILE_ATTRIBUTE_DATA sfad{};
+    if (GetFileAttributesExW(stylePath.c_str(), GetFileExInfoStandard, &sfad)) {
+        app->bbStyleLastWrite = sfad.ftLastWriteTime;
+        app->hasBbStyleTime = true;
+    }
 
     ThemePalette bb = BuildWindowsTheme();
     bb.usingBBLean = true;
@@ -1521,7 +1529,6 @@ static void SwitchWorkspace(AppState* app, int targetIdx) {
     TriggerActivityLed(app);
 
     if (app->hBB && IsWindow(app->hBB)) {
-        SendMessageW(app->hBB, BB_WORKSPACE, BBWS_SWITCHTODESK, static_cast<LPARAM>(targetIdx));
         char broam[48]{};
         std::snprintf(broam, sizeof(broam), "@BBCore.Workspace%d", targetIdx + 1);
         SendBBBroam(app->hBB, app->hwndMain, broam);
@@ -1547,16 +1554,31 @@ static void SyncBBLeanConnection(AppState* app) {
     if (found && IsWindow(found)) {
         if (!app->bbRegistered || app->hBB != found) {
             app->hBB = found;
-            SendMessageW(app->hBB, BB_REGISTERMESSAGE,
-                         reinterpret_cast<WPARAM>(app->hwndMain),
-                         reinterpret_cast<LPARAM>(app->bbMessages));
-            SendMessageW(app->hBB, BB_SETSTICKY,
-                         reinterpret_cast<WPARAM>(app->hwndMain),
-                         static_cast<LPARAM>(TRUE));
             app->bbRegistered = true;
             RefreshTheme(app);
         } else {
-            SyncBBLeanWorkspaceNamesFromRc(app, false);
+            bool rcChanged = false;
+            if (!app->bbRcPath.empty()) {
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                if (GetFileAttributesExW(app->bbRcPath.c_str(), GetFileExInfoStandard, &fad)) {
+                    if (!app->hasBbRcTime || CompareFileTime(&fad.ftLastWriteTime, &app->bbRcLastWrite) != 0) {
+                        rcChanged = true;
+                    }
+                }
+            }
+            if (!rcChanged && !app->bbStylePath.empty()) {
+                WIN32_FILE_ATTRIBUTE_DATA sfad{};
+                if (GetFileAttributesExW(app->bbStylePath.c_str(), GetFileExInfoStandard, &sfad)) {
+                    if (!app->hasBbStyleTime || CompareFileTime(&sfad.ftLastWriteTime, &app->bbStyleLastWrite) != 0) {
+                        rcChanged = true;
+                    }
+                }
+            }
+            if (rcChanged) {
+                RefreshTheme(app);
+            } else {
+                SyncBBLeanWorkspaceNamesFromRc(app, false);
+            }
         }
     } else {
         if (app->bbRegistered) {
@@ -1564,6 +1586,8 @@ static void SyncBBLeanConnection(AppState* app) {
             app->bbRegistered = false;
             app->bbRcPath.clear();
             app->hasBbRcTime = false;
+            app->bbStylePath.clear();
+            app->hasBbStyleTime = false;
             RefreshTheme(app);
         } else {
             // Sync active Windows Virtual Desktop indicator when running standalone
@@ -3528,12 +3552,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 app->posY = wr.top;
             }
             SaveConfig(app);
-
-            if (app->bbRegistered && app->hBB && IsWindow(app->hBB)) {
-                SendMessageW(app->hBB, BB_UNREGISTERMESSAGE,
-                             reinterpret_cast<WPARAM>(hwnd),
-                             reinterpret_cast<LPARAM>(app->bbMessages));
-            }
             for (auto& s : app->leftSlots) {
                 if (s.hwndSub) { DestroyWindow(s.hwndSub); s.hwndSub = nullptr; }
                 FreeSlotIcons(s);
@@ -3553,6 +3571,31 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static bool IsDirectoryWritable(const std::wstring& dir) {
+    std::wstring probe = dir + L"\\.bbfrontpanel_probe.tmp";
+    HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        return true;
+    }
+    return false;
+}
+
+static std::wstring ResolveIniPath(const std::wstring& exeDir) {
+    if (IsDirectoryWritable(exeDir)) {
+        return exeDir + L"\\bbFrontPanel.ini";
+    }
+    wchar_t appData[MAX_PATH]{};
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        std::wstring cfgDir = std::wstring(appData) + L"\\bbFrontPanel";
+        CreateDirectoryW(cfgDir.c_str(), nullptr);
+        return cfgDir + L"\\bbFrontPanel.ini";
+    }
+    return exeDir + L"\\bbFrontPanel.ini";
 }
 
 // ---------------------------------------------------------------------------
@@ -3577,7 +3620,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     std::wstring fullExe(modPath);
     size_t slash = fullExe.find_last_of(L"\\/");
     app.exeDir = (slash == std::wstring::npos) ? L"." : fullExe.substr(0, slash);
-    app.iniPath = app.exeDir + L"\\bbFrontPanel.ini";
+    app.iniPath = ResolveIniPath(app.exeDir);
 
     if (cliReset) {
         DeleteFileW(app.iniPath.c_str());
@@ -3663,7 +3706,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     RefreshTheme(&app);
 
     SetTimer(hwndMain, TIMER_CLOCK, 1000, nullptr);
-    SetTimer(hwndMain, TIMER_BB_CHECK, 3000, nullptr);
+    SetTimer(hwndMain, TIMER_BB_CHECK, 1500, nullptr);
 
     ShowWindow(hwndMain, nCmdShow);
     UpdateWindow(hwndMain);

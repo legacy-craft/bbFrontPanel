@@ -30,13 +30,14 @@ Written in **C++17** using **pure Win32 APIs** (`windows.h`, `shellapi.h`, `psap
 
 ---
 
-## Downloading `bbFrontPanel.exe`
+## Downloading & Installing
 
-You do not need a local compiler to use **bbFrontPanel**. Every push to `main`/`master` and every version tag (`v*`) automatically builds a standalone, statically linked `bbFrontPanel.exe` via **GitHub Actions**:
+You do not need a local compiler to use **bbFrontPanel**. Every push to `main`/`master` and every version tag (`v*`) automatically builds a **Windows Setup Installer** (`bbFrontPanel-v...-setup-win64.exe`) and standalone executable via **GitHub Actions**:
 
 1. Open the **Actions** tab in this repository.
 2. Select the latest **Build bbFrontPanel (Windows x64)** workflow run.
-3. Download the **`bbFrontPanel-v...-win64`** artifact (or grab the release archive directly from **Releases** for tagged versions).
+3. Download the **`bbFrontPanel-v...-setup-win64`** artifact and run the setup installer (or grab the installer / standalone `.exe` from **Releases** for tagged versions).
+   *(Note: When installed to a non-writable folder, configuration is automatically stored under `%APPDATA%\bbFrontPanel\bbFrontPanel.ini`.)*
 
 To trigger an automated GitHub Release:
 ```bash
