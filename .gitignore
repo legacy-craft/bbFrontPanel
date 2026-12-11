@@ -13,3 +13,5 @@ coverage/
 *.obj
 *.zip
 bbFrontPanel.ini
+public/assets/
+.aistudio/
