@@ -47,19 +47,76 @@ VIAddVersionKey "LegalCopyright" "Copyright (C) 2026 bbFrontPanel Contributors (
 !insertmacro MUI_LANGUAGE "English"
 
 Function CloseRunningApp
-  FindWindow $0 "bbFrontPanelClass" ""
-  ${If} $0 != 0
+  StrCpy $1 0
+  ${DoWhile} $1 < 12
+    FindWindow $0 "bbFrontPanelClass" ""
+    ${If} $0 == 0
+      ${ExitDo}
+    ${EndIf}
     SendMessage $0 ${WM_CLOSE_MSG} 0 0
-    Sleep 500
-  ${EndIf}
+    Sleep 250
+    IntOp $1 $1 + 1
+  ${Loop}
 FunctionEnd
 
 Function un.CloseRunningApp
-  FindWindow $0 "bbFrontPanelClass" ""
-  ${If} $0 != 0
+  StrCpy $1 0
+  ${DoWhile} $1 < 12
+    FindWindow $0 "bbFrontPanelClass" ""
+    ${If} $0 == 0
+      ${ExitDo}
+    ${EndIf}
     SendMessage $0 ${WM_CLOSE_MSG} 0 0
-    Sleep 500
+    Sleep 250
+    IntOp $1 $1 + 1
+  ${Loop}
+FunctionEnd
+
+Function .onInit
+  ReadRegStr $R0 HKCU "${UNINST_KEY}" "DisplayVersion"
+  ReadRegStr $R1 HKCU "${UNINST_KEY}" "UninstallString"
+  ReadRegStr $R2 HKCU "${UNINST_KEY}" "InstallLocation"
+
+  ${If} $R2 == ""
+    ReadRegStr $R2 HKCU "Software\${APP_NAME}" "InstallDir"
   ${EndIf}
+  ${If} $R2 == ""
+    ${If} ${FileExists} "$INSTDIR\bbFrontPanel.exe"
+      StrCpy $R2 "$INSTDIR"
+    ${EndIf}
+  ${EndIf}
+
+  ${If} $R1 != ""
+  ${OrIf} ${FileExists} "$R2\bbFrontPanel.exe"
+  ${OrIf} ${FileExists} "$R2\uninstall.exe"
+    ${If} $R0 == ""
+      StrCpy $R0 "previous version"
+    ${EndIf}
+    ${If} $R2 == ""
+      StrCpy $R2 "$INSTDIR"
+    ${EndIf}
+
+    MessageBox MB_YESNOCANCEL|MB_ICONINFORMATION \
+      "${APP_NAME} ($R0) is already installed in:$\n$R2$\n$\nDo you want to uninstall the previous version before installing ${APP_NAME} (${APP_VER_STR})?$\n(Your saved configuration files will be preserved.)" \
+      IDYES do_uninst IDCANCEL abort_inst
+    Goto done_init
+
+    do_uninst:
+      Call CloseRunningApp
+      ${If} ${FileExists} "$R2\uninstall.exe"
+        ExecWait '"$R2\uninstall.exe" /S _?=$R2'
+        Delete "$R2\uninstall.exe"
+        RMDir "$R2"
+      ${ElseIf} $R1 != ""
+        ExecWait '$R1 /S _?=$R2'
+      ${EndIf}
+      Goto done_init
+
+    abort_inst:
+      Abort
+  ${EndIf}
+
+  done_init:
 FunctionEnd
 
 Section "Install"
@@ -95,6 +152,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall bbFrontPanel.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
+  ; Preserve user configuration files (bbFrontPanel.ini, bbFrontPanel.saved.ini)
   Delete "$INSTDIR\bbFrontPanel.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\README.md"
