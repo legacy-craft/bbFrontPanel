@@ -13,7 +13,7 @@
 // GNU General Public License for more details.
 //
 // Compile with MinGW-w64:
-//   x86_64-w64-mingw32-g++ -O2 -Wall -Wextra -std=c++17 -DUNICODE -D_UNICODE bbFrontPanel.cpp -o bbFrontPanel.exe -mwindows -static -static-libgcc -static-libstdc++ -lgdi32 -lshell32 -lpsapi -lcomdlg32 -lgdiplus -lole32 -luuid
+//   x86_64-w64-mingw32-g++ -O2 -Wall -Wextra -std=c++17 -DUNICODE -D_UNICODE bbFrontPanel.cpp -o bbFrontPanel.exe -mwindows -static -static-libgcc -static-libstdc++ -lgdi32 -lshell32 -lpsapi -lcomdlg32 -lgdiplus -lole32 -luuid -lcomctl32
 
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -32,6 +32,7 @@
 #endif
 
 #include <windows.h>
+#include <ole2.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <objbase.h>
@@ -61,6 +62,7 @@
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "uuid.lib")
+#pragma comment(lib, "comctl32.lib")
 #endif
 
 // ---------------------------------------------------------------------------
@@ -131,6 +133,7 @@ enum {
     TIMER_BB_CHECK   = 3
 };
 static constexpr UINT WM_APP_RESTORE_PANEL = WM_APP + 42;
+static constexpr UINT WM_APP_DROP_PATHS    = WM_APP + 43;
 
 // Layout geometry (Compact 32x32 CDE Front Panel proportions)
 static constexpr int PANEL_HEIGHT       = 64;
@@ -276,6 +279,8 @@ struct AppState {
     HINSTANCE hInst = nullptr;
     HWND hwndMain = nullptr;
     HWND hwndCal = nullptr;
+    HWND hwndTip = nullptr;
+    std::wstring tooltipBuf;
 
     HWND hBB = nullptr;
     bool bbRegistered = false;
@@ -1667,17 +1672,17 @@ static HICON LoadImageFileGdiplus(const std::wstring& path, int desiredSize) {
     return hIcon;
 }
 
-static std::wstring DeriveLabelFromPath(const std::wstring& path);
-static bool ParseWslUncPath(const std::wstring& path, std::wstring& distroOut, std::wstring& linuxPathOut);
-static bool ParseWslDesktopFile(const std::wstring& desktopPath, struct DesktopEntryInfo& info);
-static HICON LoadScaledIcon(const std::wstring& path, int desiredSize, int depth = 0);
-
 struct DesktopEntryInfo {
     std::wstring name;
     std::wstring exec;
     std::wstring icon;
     bool terminal = false;
 };
+
+static std::wstring DeriveLabelFromPath(const std::wstring& path);
+static bool ParseWslUncPath(const std::wstring& path, std::wstring& distroOut, std::wstring& linuxPathOut);
+static bool ParseWslDesktopFile(const std::wstring& desktopPath, DesktopEntryInfo& info);
+static HICON LoadScaledIcon(const std::wstring& path, int desiredSize, int depth = 0);
 
 static std::wstring GetWslUncRoot(const std::wstring& path, const std::wstring& distro) {
     std::wstring low = ToLowerW(path);
@@ -2009,6 +2014,8 @@ static void CloseSlotSubpanel(AppState* app, MainSlot* slot);
 static void CloseAllSubpanels(AppState* app);
 static void RepositionOpenSubpanels(AppState* app);
 static void ComputeLayout(AppState* app);
+static void EnablePanelDropTarget(AppState* app, HWND hwnd, bool isSubpanel);
+static void DisablePanelDropTarget(HWND hwnd);
 
 static void EnsurePrimaryAtSubZero(MainSlot* slot, bool moveToFront) {
     if (!slot || !slot->hasSubpanel || slot->primary.path.empty()) return;
@@ -2437,11 +2444,19 @@ static bool LoadConfigFromPath(AppState* app, const wchar_t* ini) {
     if (attrs == INVALID_FILE_ATTRIBUTES) return false;
 
     for (auto& s : app->leftSlots) {
-        if (s.hwndSub) { DestroyWindow(s.hwndSub); s.hwndSub = nullptr; }
+        if (s.hwndSub) {
+            DisablePanelDropTarget(s.hwndSub);
+            DestroyWindow(s.hwndSub);
+            s.hwndSub = nullptr;
+        }
         FreeSlotIcons(s);
     }
     for (auto& s : app->rightSlots) {
-        if (s.hwndSub) { DestroyWindow(s.hwndSub); s.hwndSub = nullptr; }
+        if (s.hwndSub) {
+            DisablePanelDropTarget(s.hwndSub);
+            DestroyWindow(s.hwndSub);
+            s.hwndSub = nullptr;
+        }
         FreeSlotIcons(s);
     }
     app->leftSlots.clear();
@@ -2779,6 +2794,61 @@ static void HandleBBDesktopInfo(AppState* app, LPARAM lParam) {
 // ---------------------------------------------------------------------------
 // Layout Computation
 // ---------------------------------------------------------------------------
+static void ClearTipTools(HWND hwndTip) {
+    if (!hwndTip) return;
+    for (;;) {
+        LRESULT cnt = SendMessageW(hwndTip, TTM_GETTOOLCOUNT, 0, 0);
+        if (cnt <= 0) break;
+        wchar_t textBuf[128]{};
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.lpszText = textBuf;
+        if (!SendMessageW(hwndTip, TTM_ENUMTOOLSW, 0, reinterpret_cast<LPARAM>(&ti))) break;
+        SendMessageW(hwndTip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
+}
+
+static void AddTipTool(HWND hwndTip, HWND hwndMain, UINT_PTR id, const RECT& rc) {
+    if (!hwndTip || !hwndMain || IsRectEmpty(&rc)) return;
+    TOOLINFOW ti{};
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_SUBCLASS;
+    ti.hwnd = hwndMain;
+    ti.uId = id;
+    ti.rect = rc;
+    ti.lpszText = LPSTR_TEXTCALLBACKW;
+    SendMessageW(hwndTip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
+static void SyncPanelTooltips(AppState* app) {
+    if (!app || !app->hwndTip || !app->hwndMain) return;
+    ClearTipTools(app->hwndTip);
+
+    UINT_PTR id = 1;
+    AddTipTool(app->hwndTip, app->hwndMain, id++, app->winMenuBtnRect);
+    AddTipTool(app->hwndTip, app->hwndMain, id++, app->minBtnRect);
+    AddTipTool(app->hwndTip, app->hwndMain, id++, app->clockRect);
+    AddTipTool(app->hwndTip, app->hwndMain, id++, app->calendarRect);
+    AddTipTool(app->hwndTip, app->hwndMain, id++, app->lockRect);
+    AddTipTool(app->hwndTip, app->hwndMain, id++, app->switchBlankRect);
+    AddTipTool(app->hwndTip, app->hwndMain, id++, app->exitRect);
+    for (int i = 0; i < 4; ++i) {
+        AddTipTool(app->hwndTip, app->hwndMain, id++, app->wsRects[i]);
+    }
+    for (const auto& s : app->leftSlots) {
+        AddTipTool(app->hwndTip, app->hwndMain, id++, s.iconRect);
+        if (s.hasSubpanel) {
+            AddTipTool(app->hwndTip, app->hwndMain, id++, s.arrowRect);
+        }
+    }
+    for (const auto& s : app->rightSlots) {
+        AddTipTool(app->hwndTip, app->hwndMain, id++, s.iconRect);
+        if (s.hasSubpanel) {
+            AddTipTool(app->hwndTip, app->hwndMain, id++, s.arrowRect);
+        }
+    }
+}
+
 static void ComputeLayout(AppState* app) {
     const int topY = 4;
     const int widgetH = PANEL_HEIGHT - 8; // 56px
@@ -2847,6 +2917,7 @@ static void ComputeLayout(AppState* app) {
         app->panelWidth - HANDLE_WIDTH + 2, 4,
         app->panelWidth - 2, 4 + (HANDLE_WIDTH - 4)
     };
+    SyncPanelTooltips(app);
 }
 
 static void GetBottomCenterPosition(HWND hwndRef, int panelWidth, int& outX, int& outY) {
@@ -3364,6 +3435,7 @@ static void PaintMainPanel(HWND hwnd, AppState* app) {
     EndPaint(hwnd, &ps);
 }
 
+
 // ---------------------------------------------------------------------------
 // Independent Persistent Subpanel Popup Windows (CDE 1.2)
 // ---------------------------------------------------------------------------
@@ -3382,7 +3454,7 @@ static void OpenOrUpdateSubpanel(AppState* app, int side, int slotIdx) {
             app->hwndMain, nullptr, app->hInst, app
         );
         if (!slot.hwndSub) return;
-        DragAcceptFiles(slot.hwndSub, TRUE);
+        EnablePanelDropTarget(app, slot.hwndSub, true);
     }
     slot.subHoverItem = -2;
 
@@ -3891,6 +3963,7 @@ static bool DeleteSlotAt(AppState* app, int side, int slotIdx) {
     if (slotIdx < 0 || slotIdx >= static_cast<int>(vec.size())) return false;
     MainSlot& target = vec[static_cast<size_t>(slotIdx)];
     if (target.hwndSub) {
+        DisablePanelDropTarget(target.hwndSub);
         DestroyWindow(target.hwndSub);
         target.hwndSub = nullptr;
     }
@@ -3920,10 +3993,14 @@ static bool BrowseForProgram(HWND owner, std::wstring& outPath) {
     return false;
 }
 
-static void HandleDropFiles(AppState* app, HDROP hDrop, HWND sourceSubHwnd) {
-    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+struct PendingDrop {
+    std::vector<std::wstring> paths;
     POINT dropPt{};
-    DragQueryPoint(hDrop, &dropPt);
+    HWND sourceSubHwnd = nullptr;
+};
+
+static void HandleDroppedPaths(AppState* app, const std::vector<std::wstring>& paths, POINT dropPt, HWND sourceSubHwnd) {
+    if (!app || paths.empty()) return;
 
     int targetSide = -1;
     int targetSlot = -1;
@@ -3931,12 +4008,9 @@ static void HandleDropFiles(AppState* app, HDROP hDrop, HWND sourceSubHwnd) {
 
     if (sourceSubHwnd != nullptr) {
         FindSlotBySubHwnd(app, sourceSubHwnd, &targetSide, &targetSlot);
-    } else if (PtInRect(&app->switchBlankRect, dropPt) && count > 0) {
-        UINT len = DragQueryFileW(hDrop, 0, nullptr, 0);
-        if (len > 0) {
-            std::wstring path(len + 1, L'\0');
-            DragQueryFileW(hDrop, 0, &path[0], len + 1);
-            path.resize(len);
+    } else if (PtInRect(&app->switchBlankRect, dropPt)) {
+        const std::wstring& path = paths[0];
+        if (!path.empty()) {
             FreeLaunchItemIcons(app->switchPos3);
             app->switchPos3.path = path;
             app->switchPos3.label = DeriveLabelForItem(path);
@@ -3945,7 +4019,6 @@ static void HandleDropFiles(AppState* app, HDROP hDrop, HWND sourceSubHwnd) {
             InvalidateRect(app->hwndMain, &app->switchBlankRect, FALSE);
             TriggerActivityLed(app);
         }
-        DragFinish(hDrop);
         return;
     } else {
         for (size_t i = 0; i < app->leftSlots.size(); ++i) {
@@ -3990,23 +4063,252 @@ static void HandleDropFiles(AppState* app, HDROP hDrop, HWND sourceSubHwnd) {
     }
 
     if (targetSide >= 0 && targetSlot >= 0) {
-        for (UINT i = 0; i < count; ++i) {
-            UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
-            if (len == 0) continue;
-            std::wstring path(len + 1, L'\0');
-            DragQueryFileW(hDrop, i, &path[0], len + 1);
-            path.resize(len);
-
+        for (size_t i = 0; i < paths.size(); ++i) {
+            if (paths[i].empty()) continue;
             bool putInSub = asSubItem || (i > 0);
-            AddProgramToSlot(app, targetSide, targetSlot, path, putInSub, !putInSub);
+            AddProgramToSlot(app, targetSide, targetSlot, paths[i], putInSub, !putInSub);
         }
         if (asSubItem && sourceSubHwnd == nullptr) {
             OpenOrUpdateSubpanel(app, targetSide, targetSlot);
         }
         TriggerActivityLed(app);
     }
+}
 
+static void HandleDropFiles(AppState* app, HDROP hDrop, HWND sourceSubHwnd) {
+    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+    POINT dropPt{};
+    DragQueryPoint(hDrop, &dropPt);
+    std::vector<std::wstring> paths;
+    paths.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+        UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+        if (len == 0) continue;
+        std::wstring path(len + 1, L'\0');
+        DragQueryFileW(hDrop, i, &path[0], len + 1);
+        path.resize(len);
+        paths.push_back(std::move(path));
+    }
     DragFinish(hDrop);
+    HandleDroppedPaths(app, paths, dropPt, sourceSubHwnd);
+}
+
+class PanelDropTarget final : public IDropTarget {
+    LONG refCount_ = 1;
+    AppState* app_ = nullptr;
+    HWND hwndTarget_ = nullptr;
+    bool isSubpanel_ = false;
+    bool canDrop_ = false;
+
+    static DWORD ChooseEffect(DWORD allowed) {
+        if (allowed & DROPEFFECT_COPY) return DROPEFFECT_COPY;
+        if (allowed & DROPEFFECT_LINK) return DROPEFFECT_LINK;
+        return DROPEFFECT_NONE;
+    }
+
+    static bool HasSupportedFormat(IDataObject* pDataObj) {
+        if (!pDataObj) return false;
+        FORMATETC fmteDrop = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        if (pDataObj->QueryGetData(&fmteDrop) == S_OK) return true;
+        static UINT cfIdList = RegisterClipboardFormatW(L"Shell IDList Array");
+        if (cfIdList) {
+            FORMATETC fmteId = { static_cast<CLIPFORMAT>(cfIdList), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            if (pDataObj->QueryGetData(&fmteId) == S_OK) return true;
+        }
+        return false;
+    }
+
+    static void ExtractPaths(IDataObject* pDataObj, std::vector<std::wstring>& outPaths) {
+        if (!pDataObj) return;
+        FORMATETC fmteDrop = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        STGMEDIUM stgm{};
+        if (SUCCEEDED(pDataObj->GetData(&fmteDrop, &stgm))) {
+            if (stgm.tymed == TYMED_HGLOBAL && stgm.hGlobal) {
+                HDROP hDrop = static_cast<HDROP>(GlobalLock(stgm.hGlobal));
+                if (hDrop) {
+                    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                    for (UINT i = 0; i < count; ++i) {
+                        UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                        if (len > 0) {
+                            std::wstring p(len + 1, L'\0');
+                            DragQueryFileW(hDrop, i, &p[0], len + 1);
+                            p.resize(len);
+                            outPaths.push_back(std::move(p));
+                        }
+                    }
+                    GlobalUnlock(stgm.hGlobal);
+                }
+            }
+            ReleaseStgMedium(&stgm);
+        }
+        if (!outPaths.empty()) return;
+
+        static UINT cfIdList = RegisterClipboardFormatW(L"Shell IDList Array");
+        if (cfIdList) {
+            FORMATETC fmteId = { static_cast<CLIPFORMAT>(cfIdList), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            STGMEDIUM stgmId{};
+            if (SUCCEEDED(pDataObj->GetData(&fmteId, &stgmId))) {
+                if (stgmId.tymed == TYMED_HGLOBAL && stgmId.hGlobal) {
+                    LPIDA pida = static_cast<LPIDA>(GlobalLock(stgmId.hGlobal));
+                    if (pida && pida->cidl > 0) {
+                        LPCITEMIDLIST pidlFolder = reinterpret_cast<LPCITEMIDLIST>(
+                            reinterpret_cast<const BYTE*>(pida) + pida->aoffset[0]);
+                        for (UINT i = 1; i <= pida->cidl; ++i) {
+                            LPCITEMIDLIST pidlChild = reinterpret_cast<LPCITEMIDLIST>(
+                                reinterpret_cast<const BYTE*>(pida) + pida->aoffset[i]);
+                            LPITEMIDLIST pidlFull = ILCombine(pidlFolder, pidlChild);
+                            if (pidlFull) {
+                                wchar_t pathBuf[MAX_PATH * 2]{};
+                                if (SHGetPathFromIDListW(pidlFull, pathBuf) && pathBuf[0] != L'\0') {
+                                    outPaths.emplace_back(pathBuf);
+                                }
+                                CoTaskMemFree(pidlFull);
+                            }
+                        }
+                    }
+                    if (pida) GlobalUnlock(stgmId.hGlobal);
+                }
+                ReleaseStgMedium(&stgmId);
+            }
+        }
+    }
+
+public:
+    PanelDropTarget(AppState* app, HWND hwnd, bool isSubpanel)
+        : app_(app), hwndTarget_(hwnd), isSubpanel_(isSubpanel) {}
+    ~PanelDropTarget() = default;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppv = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&refCount_));
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = static_cast<ULONG>(InterlockedDecrement(&refCount_));
+        if (r == 0) delete this;
+        return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) override {
+        (void)grfKeyState;
+        (void)pt;
+        canDrop_ = HasSupportedFormat(pDataObj);
+        if (pdwEffect) {
+            *pdwEffect = canDrop_ ? ChooseEffect(*pdwEffect) : DROPEFFECT_NONE;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) override {
+        (void)grfKeyState;
+        (void)pt;
+        if (pdwEffect) {
+            *pdwEffect = canDrop_ ? ChooseEffect(*pdwEffect) : DROPEFFECT_NONE;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        canDrop_ = false;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) override {
+        (void)grfKeyState;
+        std::vector<std::wstring> paths;
+        ExtractPaths(pDataObj, paths);
+        if (paths.empty() || !app_ || !app_->hwndMain) {
+            if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+
+        POINT clientPt{ pt.x, pt.y };
+        ScreenToClient(hwndTarget_, &clientPt);
+        auto* pending = new PendingDrop{ std::move(paths), clientPt, isSubpanel_ ? hwndTarget_ : nullptr };
+        if (!PostMessageW(app_->hwndMain, WM_APP_DROP_PATHS, 0, reinterpret_cast<LPARAM>(pending))) {
+            delete pending;
+        }
+        if (pdwEffect) {
+            *pdwEffect = ChooseEffect(*pdwEffect);
+        }
+        return S_OK;
+    }
+};
+
+static void AllowDropMessagesThroughUipi(HWND hwnd) {
+    typedef BOOL (WINAPI* PFN_ChangeWindowMessageFilterEx)(HWND, UINT, DWORD, void*);
+    static PFN_ChangeWindowMessageFilterEx pFilter = nullptr;
+    static bool searched = false;
+    if (!searched) {
+        searched = true;
+        LoadProc(GetModuleHandleW(L"user32.dll"), "ChangeWindowMessageFilterEx", pFilter);
+    }
+    if (pFilter && hwnd) {
+        static constexpr DWORD kMsgFltAllow = 1;
+        static constexpr UINT kWmCopyGlobalData = 0x0049;
+        pFilter(hwnd, WM_DROPFILES, kMsgFltAllow, nullptr);
+        pFilter(hwnd, WM_COPYDATA, kMsgFltAllow, nullptr);
+        pFilter(hwnd, kWmCopyGlobalData, kMsgFltAllow, nullptr);
+    }
+}
+
+static void EnablePanelDropTarget(AppState* app, HWND hwnd, bool isSubpanel) {
+    if (!hwnd) return;
+    AllowDropMessagesThroughUipi(hwnd);
+    auto* target = new PanelDropTarget(app, hwnd, isSubpanel);
+    HRESULT hr = RegisterDragDrop(hwnd, target);
+    target->Release(); // RegisterDragDrop holds its own AddRef if S_OK
+    if (FAILED(hr)) {
+        DragAcceptFiles(hwnd, TRUE);
+    }
+}
+
+static void DisablePanelDropTarget(HWND hwnd) {
+    if (hwnd && IsWindow(hwnd)) {
+        RevokeDragDrop(hwnd);
+    }
+}
+
+static std::wstring GetTooltipTextForTarget(AppState* app, const HitTarget& ht) {
+    if (!app) return L"";
+    switch (ht.zone) {
+        case HitZone::SlotIcon: {
+            MainSlot* slot = GetSlotPtr(app, ht.side, ht.index);
+            if (!slot || slot->primary.path.empty()) return L"";
+            return !slot->primary.label.empty() ? slot->primary.label : DeriveLabelForItem(slot->primary.path);
+        }
+        case HitZone::SlotArrow: {
+            MainSlot* slot = GetSlotPtr(app, ht.side, ht.index);
+            if (!slot || !slot->hasSubpanel) return L"";
+            return slot->primary.label.empty() ? L"Subpanel" : (slot->primary.label + L" Subpanel");
+        }
+        case HitZone::WsBtn:
+            if (ht.index >= 0 && ht.index < 4) return app->wsNames[ht.index];
+            return L"";
+        case HitZone::SwitchBlank:
+            return !app->switchPos3.path.empty()
+                ? (!app->switchPos3.label.empty() ? app->switchPos3.label : DeriveLabelForItem(app->switchPos3.path))
+                : L"";
+        case HitZone::WinMenuBtn:   return L"Window Menu";
+        case HitZone::MinimizeBtn:  return L"Minimize Panel";
+        case HitZone::LockBtn:      return L"Lock Workstation";
+        case HitZone::ExitBtn:      return L"Exit / Shut Down";
+        case HitZone::CalendarWidget: return L"Calendar";
+        case HitZone::ClockWidget:  return L"Clock";
+        case HitZone::LeftHandle:
+        case HitZone::RightHandle:  return L"Move Panel";
+        default:                    return L"";
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4266,11 +4568,19 @@ static void RestoreFrontPanelDefaults(AppState* app, bool askConfirm) {
     if (app->hwndCal) ShowWindow(app->hwndCal, SW_HIDE);
 
     for (auto& s : app->leftSlots) {
-        if (s.hwndSub) { DestroyWindow(s.hwndSub); s.hwndSub = nullptr; }
+        if (s.hwndSub) {
+            DisablePanelDropTarget(s.hwndSub);
+            DestroyWindow(s.hwndSub);
+            s.hwndSub = nullptr;
+        }
         FreeSlotIcons(s);
     }
     for (auto& s : app->rightSlots) {
-        if (s.hwndSub) { DestroyWindow(s.hwndSub); s.hwndSub = nullptr; }
+        if (s.hwndSub) {
+            DisablePanelDropTarget(s.hwndSub);
+            DestroyWindow(s.hwndSub);
+            s.hwndSub = nullptr;
+        }
         FreeSlotIcons(s);
     }
     FreeLaunchItemIcons(app->switchPos3);
@@ -4698,8 +5008,32 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
 
+        case WM_NOTIFY: {
+            const auto* nmh = reinterpret_cast<const NMHDR*>(lParam);
+            if (nmh && app->hwndTip && nmh->hwndFrom == app->hwndTip && nmh->code == TTN_GETDISPINFOW) {
+                auto* ttdi = reinterpret_cast<NMTTDISPINFOW*>(lParam);
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                HitTarget ht = HitTestMain(app, pt);
+                app->tooltipBuf = GetTooltipTextForTarget(app, ht);
+                ttdi->hinst = nullptr;
+                if (app->tooltipBuf.empty()) {
+                    ttdi->szText[0] = L'\0';
+                    ttdi->lpszText = ttdi->szText;
+                } else {
+                    ttdi->lpszText = const_cast<wchar_t*>(app->tooltipBuf.c_str());
+                }
+                return 0;
+            }
+            break;
+        }
+
         case WM_MOUSELEAVE:
             app->trackingMouse = false;
+            if (app->hwndTip) {
+                SendMessageW(app->hwndTip, TTM_POP, 0, 0);
+            }
             if (app->hoverTarget.zone != HitZone::None || app->pressedTarget.zone != HitZone::None) {
                 app->hoverTarget = HitTarget{};
                 app->pressedTarget = HitTarget{};
@@ -4708,6 +5042,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
 
         case WM_LBUTTONDOWN: {
+            if (app->hwndTip) {
+                SendMessageW(app->hwndTip, TTM_POP, 0, 0);
+            }
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             app->pressedTarget = HitTestMain(app, pt);
             SetCapture(hwnd);
@@ -4778,6 +5115,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case WM_DROPFILES:
             HandleDropFiles(app, reinterpret_cast<HDROP>(wParam), nullptr);
             return 0;
+
+        case WM_APP_DROP_PATHS: {
+            auto* pending = reinterpret_cast<PendingDrop*>(lParam);
+            if (pending) {
+                HandleDroppedPaths(app, pending->paths, pending->dropPt, pending->sourceSubHwnd);
+                delete pending;
+            }
+            return 0;
+        }
 
         case WM_APP_RESTORE_PANEL:
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
@@ -4862,6 +5208,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                         } else {
                             CloseSlotSubpanel(app, slot);
                         }
+                        SyncPanelTooltips(app);
                         SaveConfig(app);
                         InvalidateRect(hwnd, &slot->arrowRect, FALSE);
                     }
@@ -5034,12 +5381,21 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 app->posY = wr.top;
             }
             SaveConfig(app);
+            DisablePanelDropTarget(hwnd);
             for (auto& s : app->leftSlots) {
-                if (s.hwndSub) { DestroyWindow(s.hwndSub); s.hwndSub = nullptr; }
+                if (s.hwndSub) {
+                    DisablePanelDropTarget(s.hwndSub);
+                    DestroyWindow(s.hwndSub);
+                    s.hwndSub = nullptr;
+                }
                 FreeSlotIcons(s);
             }
             for (auto& s : app->rightSlots) {
-                if (s.hwndSub) { DestroyWindow(s.hwndSub); s.hwndSub = nullptr; }
+                if (s.hwndSub) {
+                    DisablePanelDropTarget(s.hwndSub);
+                    DestroyWindow(s.hwndSub);
+                    s.hwndSub = nullptr;
+                }
                 FreeSlotIcons(s);
             }
             FreeLaunchItemIcons(app->switchPos3);
@@ -5095,19 +5451,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     }
 
     struct ComGdiGuard {
-        bool comInit = false;
+        bool oleInit = false;
         ULONG_PTR gdiToken = 0;
         ComGdiGuard() {
-            HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-            comInit = (hr == S_OK || hr == S_FALSE);
+            HRESULT hr = OleInitialize(nullptr);
+            oleInit = (hr == S_OK || hr == S_FALSE);
             Gdiplus::GdiplusStartupInput gdiInput;
             Gdiplus::GdiplusStartup(&gdiToken, &gdiInput, nullptr);
         }
         ~ComGdiGuard() {
             if (gdiToken) Gdiplus::GdiplusShutdown(gdiToken);
-            if (comInit) CoUninitialize();
+            if (oleInit) OleUninitialize();
         }
     } comGdiGuard;
+
+    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_WIN95_CLASSES | ICC_BAR_CLASSES };
+    InitCommonControlsEx(&icc);
 
     AppState app{};
     app.hInst = hInst;
@@ -5194,20 +5553,20 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     if (!hwndMain) return 1;
     SetWindowTextW(hwndMain, L"bbFrontPanel");
 
-    HWND hwndTip = CreateWindowExW(
-        WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+    app.hwndTip = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        TOOLTIPS_CLASSW,
+        nullptr,
         WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
-        0, 0, 0, 0, hwndMain, nullptr, hInst, nullptr
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        hwndMain, nullptr, hInst, nullptr
     );
-    if (hwndTip) {
-        TOOLINFOW ti{};
-        ti.cbSize = sizeof(ti);
-        ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-        ti.hwnd = hwndMain;
-        ti.uId = reinterpret_cast<UINT_PTR>(hwndMain);
-        ti.lpszText = LPSTR_TEXTCALLBACKW;
-        SendMessageW(hwndTip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
-        SendMessageW(hwndTip, TTM_SETMAXTIPWIDTH, 0, 300);
+    if (app.hwndTip) {
+        SendMessageW(app.hwndTip, TTM_SETMAXTIPWIDTH, 0, 320);
+        SendMessageW(app.hwndTip, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
+        SendMessageW(app.hwndTip, TTM_SETDELAYTIME, TTDT_RESHOW, 150);
+        SendMessageW(app.hwndTip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 6000);
+        SyncPanelTooltips(&app);
     }
 
     app.hwndCal = CreateWindowExW(
@@ -5219,7 +5578,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
         hwndMain, nullptr, hInst, &app
     );
 
-    DragAcceptFiles(hwndMain, TRUE);
+    EnablePanelDropTarget(&app, hwndMain, false);
 
     SyncBBLeanConnection(&app);
     RefreshTheme(&app);
