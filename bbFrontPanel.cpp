@@ -1736,6 +1736,47 @@ static HICON ResolveWslIcon(const std::wstring& path, int desiredSize) {
     return nullptr;
 }
 
+static HICON LoadShortcutIcon(const std::wstring& lnkPath, int desiredSize) {
+    CoInitialize(nullptr);
+    HICON hIcon = nullptr;
+    IShellLinkW* pShellLink = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&pShellLink)))) {
+        IPersistFile* pPersistFile = nullptr;
+        if (SUCCEEDED(pShellLink->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&pPersistFile)))) {
+            if (SUCCEEDED(pPersistFile->Load(lnkPath.c_str(), STGM_READ))) {
+                wchar_t iconPath[MAX_PATH]{};
+                int iconIndex = 0;
+                if (SUCCEEDED(pShellLink->GetIconLocation(iconPath, MAX_PATH, &iconIndex)) && iconPath[0] != L'\0') {
+                    std::wstring iPath = iconPath;
+                    wchar_t expanded[MAX_PATH]{};
+                    ExpandEnvironmentStringsW(iPath.c_str(), expanded, MAX_PATH);
+                    static PFN_PrivateExtractIconsW pExtract = nullptr;
+                    if (!pExtract) {
+                        LoadProc(GetModuleHandleW(L"user32.dll"), "PrivateExtractIconsW", pExtract);
+                    }
+                    if (pExtract) {
+                        UINT id = 0;
+                        pExtract(expanded, iconIndex, desiredSize, desiredSize, &hIcon, &id, 1, 0);
+                    }
+                    if (!hIcon) {
+                        hIcon = ExtractIconW(nullptr, expanded, iconIndex);
+                    }
+                }
+                if (!hIcon) {
+                    wchar_t target[MAX_PATH]{};
+                    if (SUCCEEDED(pShellLink->GetPath(target, MAX_PATH, nullptr, SLGP_UNCPRIORITY)) && target[0] != L'\0') {
+                        hIcon = LoadScaledIcon(target, desiredSize);
+                    }
+                }
+            }
+            pPersistFile->Release();
+        }
+        pShellLink->Release();
+    }
+    CoUninitialize();
+    return hIcon;
+}
+
 static HICON LoadScaledIcon(const std::wstring& path, int desiredSize) {
     if (path.empty()) return nullptr;
 
@@ -1775,6 +1816,11 @@ static HICON LoadScaledIcon(const std::wstring& path, int desiredSize) {
             UINT count = pExtract(path.c_str(), 0, desiredSize, desiredSize, &hIcon, &iconId, 1, 0);
             if (count >= 1 && hIcon) return hIcon;
         }
+    }
+
+    if (low.size() >= 4 && low.rfind(L".lnk") == low.size() - 4) {
+        HICON hLnkIc = LoadShortcutIcon(path, desiredSize);
+        if (hLnkIc) return hLnkIc;
     }
 
     if (low.rfind(L"\\\\wsl.localhost\\", 0) == 0 || low.rfind(L"\\\\wsl$\\", 0) == 0) {
@@ -1876,8 +1922,19 @@ static std::wstring DeriveLabelFromPath(const std::wstring& path) {
     size_t dot = name.find_last_of(L'.');
     if (dot != std::wstring::npos && dot > 0) {
         std::wstring ext = ToLowerW(name.substr(dot));
-        if (ext == L".exe" || ext == L".lnk" || ext == L".bat" || ext == L".cmd" || ext == L".sh") {
+        if (ext == L".exe" || ext == L".lnk" || ext == L".bat" || ext == L".cmd" || ext == L".sh" || ext == L".desktop") {
             name = name.substr(0, dot);
+        }
+    }
+    static const std::vector<std::wstring> distroSuffixes = {
+        L" (archlinux)", L" (ubuntu)", L" (debian)", L" (fedora)", 
+        L" (manjaro)", L" (opensuse)", L" (mint)", L" (alpine)"
+    };
+    for (const auto& suffix : distroSuffixes) {
+        if (name.size() >= suffix.size() &&
+            ToLowerW(name.substr(name.size() - suffix.size())) == ToLowerW(suffix)) {
+            name = name.substr(0, name.size() - suffix.size());
+            break;
         }
     }
     return name.empty() ? L"App" : name;
