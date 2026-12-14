@@ -43,6 +43,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -357,6 +358,49 @@ struct AppState {
 typedef LONG (WINAPI* PFN_RegOpenKeyExW)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
 typedef LONG (WINAPI* PFN_RegQueryValueExW)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
 typedef LONG (WINAPI* PFN_RegCloseKey)(HKEY);
+
+static std::wstring g_dndLogPath;
+
+static void InitDndLogPath(const std::wstring& iniPath) {
+    if (iniPath.size() >= 4 && _wcsicmp(iniPath.c_str() + iniPath.size() - 4, L".ini") == 0) {
+        g_dndLogPath = iniPath.substr(0, iniPath.size() - 4) + L".log";
+    } else {
+        g_dndLogPath = iniPath + L".log";
+    }
+    HANDLE h = CreateFileW(g_dndLogPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+}
+
+static void DndLog(const wchar_t* fmt, ...) {
+    if (g_dndLogPath.empty()) return;
+    wchar_t wbuf[1024]{};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf(wbuf, 1023, fmt, ap);
+    va_end(ap);
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t lineBuf[1200]{};
+    _snwprintf(lineBuf, 1199, L"[%02u:%02u:%02u.%03u] %s\r\n",
+               static_cast<unsigned>(st.wHour), static_cast<unsigned>(st.wMinute),
+               static_cast<unsigned>(st.wSecond), static_cast<unsigned>(st.wMilliseconds),
+               wbuf);
+
+    int utf8Len = WideCharToMultiByte(CP_UTF8, 0, lineBuf, -1, nullptr, 0, nullptr, nullptr);
+    if (utf8Len <= 1) return;
+    std::string utf8(static_cast<size_t>(utf8Len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, lineBuf, -1, &utf8[0], utf8Len - 1, nullptr, nullptr);
+
+    HANDLE h = CreateFileW(g_dndLogPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(h, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+        CloseHandle(h);
+    }
+}
 
 template <typename Fn>
 static void LoadProc(HMODULE mod, const char* name, Fn& out) {
@@ -4109,12 +4153,23 @@ class PanelDropTarget final : public IDropTarget {
     static bool HasSupportedFormat(IDataObject* pDataObj) {
         if (!pDataObj) return false;
         FORMATETC fmteDrop = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-        if (pDataObj->QueryGetData(&fmteDrop) == S_OK) return true;
+        HRESULT hrDrop = pDataObj->QueryGetData(&fmteDrop);
+        if (hrDrop == S_OK) {
+            DndLog(L"HasSupportedFormat: CF_HDROP -> S_OK");
+            return true;
+        }
         static UINT cfIdList = RegisterClipboardFormatW(L"Shell IDList Array");
+        HRESULT hrId = E_FAIL;
         if (cfIdList) {
             FORMATETC fmteId = { static_cast<CLIPFORMAT>(cfIdList), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-            if (pDataObj->QueryGetData(&fmteId) == S_OK) return true;
+            hrId = pDataObj->QueryGetData(&fmteId);
+            if (hrId == S_OK) {
+                DndLog(L"HasSupportedFormat: Shell IDList Array -> S_OK (CF_HDROP hr=0x%08X)", static_cast<unsigned>(hrDrop));
+                return true;
+            }
         }
+        DndLog(L"HasSupportedFormat: unsupported (CF_HDROP hr=0x%08X, IDList hr=0x%08X)",
+               static_cast<unsigned>(hrDrop), static_cast<unsigned>(hrId));
         return false;
     }
 
@@ -4186,6 +4241,7 @@ public:
             return S_OK;
         }
         *ppv = nullptr;
+        DndLog(L"PanelDropTarget::QueryInterface unsupported riid=%08X", static_cast<unsigned>(riid.Data1));
         return E_NOINTERFACE;
     }
 
@@ -4202,10 +4258,15 @@ public:
     HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) override {
         (void)grfKeyState;
         (void)pt;
+        DWORD inEff = pdwEffect ? *pdwEffect : 0;
         canDrop_ = HasSupportedFormat(pDataObj);
+        DWORD outEff = canDrop_ ? ChooseEffect(inEff) : DROPEFFECT_NONE;
         if (pdwEffect) {
-            *pdwEffect = canDrop_ ? ChooseEffect(*pdwEffect) : DROPEFFECT_NONE;
+            *pdwEffect = outEff;
         }
+        DndLog(L"PanelDropTarget::DragEnter sub=%d hwnd=%p canDrop=%d inEff=0x%X outEff=0x%X",
+               isSubpanel_ ? 1 : 0, static_cast<const void*>(hwndTarget_),
+               canDrop_ ? 1 : 0, static_cast<unsigned>(inEff), static_cast<unsigned>(outEff));
         return S_OK;
     }
 
@@ -4220,6 +4281,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE DragLeave() override {
         canDrop_ = false;
+        DndLog(L"PanelDropTarget::DragLeave sub=%d hwnd=%p", isSubpanel_ ? 1 : 0, static_cast<const void*>(hwndTarget_));
         return S_OK;
     }
 
@@ -4227,6 +4289,10 @@ public:
         (void)grfKeyState;
         std::vector<std::wstring> paths;
         ExtractPaths(pDataObj, paths);
+        DndLog(L"PanelDropTarget::Drop sub=%d hwnd=%p paths=%u first=%s",
+               isSubpanel_ ? 1 : 0, static_cast<const void*>(hwndTarget_),
+               static_cast<unsigned>(paths.size()),
+               paths.empty() ? L"(none)" : paths[0].c_str());
         if (paths.empty() || !app_ || !app_->hwndMain) {
             if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
             return S_OK;
@@ -4268,8 +4334,11 @@ static void EnablePanelDropTarget(AppState* app, HWND hwnd, bool isSubpanel) {
     auto* target = new PanelDropTarget(app, hwnd, isSubpanel);
     HRESULT hr = RegisterDragDrop(hwnd, target);
     target->Release(); // RegisterDragDrop holds its own AddRef if S_OK
+    DndLog(L"EnablePanelDropTarget sub=%d hwnd=%p RegisterDragDrop hr=0x%08X",
+           isSubpanel ? 1 : 0, static_cast<const void*>(hwnd), static_cast<unsigned>(hr));
     if (FAILED(hr)) {
         DragAcceptFiles(hwnd, TRUE);
+        DndLog(L"EnablePanelDropTarget fallback DragAcceptFiles(TRUE) hwnd=%p", static_cast<const void*>(hwnd));
     }
 }
 
@@ -4625,6 +4694,7 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             PaintSubpanel(hwnd, app);
             return 0;
         case WM_DROPFILES:
+            DndLog(L"SubpanelWndProc WM_DROPFILES hwnd=%p", static_cast<const void*>(hwnd));
             HandleDropFiles(app, reinterpret_cast<HDROP>(wParam), hwnd);
             return 0;
         case WM_MOUSEMOVE: {
@@ -5017,6 +5087,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 ScreenToClient(hwnd, &pt);
                 HitTarget ht = HitTestMain(app, pt);
                 app->tooltipBuf = GetTooltipTextForTarget(app, ht);
+                DndLog(L"TTN_GETDISPINFOW zone=%d text=%s", static_cast<int>(ht.zone),
+                       app->tooltipBuf.empty() ? L"(empty)" : app->tooltipBuf.c_str());
                 ttdi->hinst = nullptr;
                 if (app->tooltipBuf.empty()) {
                     ttdi->szText[0] = L'\0';
@@ -5113,12 +5185,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
 
         case WM_DROPFILES:
+            DndLog(L"MainWndProc WM_DROPFILES");
             HandleDropFiles(app, reinterpret_cast<HDROP>(wParam), nullptr);
             return 0;
 
         case WM_APP_DROP_PATHS: {
             auto* pending = reinterpret_cast<PendingDrop*>(lParam);
             if (pending) {
+                DndLog(L"MainWndProc WM_APP_DROP_PATHS count=%u", static_cast<unsigned>(pending->paths.size()));
                 HandleDroppedPaths(app, pending->paths, pending->dropPt, pending->sourceSubHwnd);
                 delete pending;
             }
@@ -5451,11 +5525,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     }
 
     struct ComGdiGuard {
+        HRESULT oleHr = E_FAIL;
         bool oleInit = false;
         ULONG_PTR gdiToken = 0;
         ComGdiGuard() {
-            HRESULT hr = OleInitialize(nullptr);
-            oleInit = (hr == S_OK || hr == S_FALSE);
+            oleHr = OleInitialize(nullptr);
+            oleInit = (oleHr == S_OK || oleHr == S_FALSE);
             Gdiplus::GdiplusStartupInput gdiInput;
             Gdiplus::GdiplusStartup(&gdiToken, &gdiInput, nullptr);
         }
@@ -5466,7 +5541,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     } comGdiGuard;
 
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_WIN95_CLASSES | ICC_BAR_CLASSES };
-    InitCommonControlsEx(&icc);
+    BOOL iccOk = InitCommonControlsEx(&icc);
 
     AppState app{};
     app.hInst = hInst;
@@ -5477,6 +5552,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     size_t slash = fullExe.find_last_of(L"\\/");
     app.exeDir = (slash == std::wstring::npos) ? L"." : fullExe.substr(0, slash);
     app.iniPath = ResolveIniPath(app.exeDir);
+    InitDndLogPath(app.iniPath);
+    DndLog(L"Startup exe=%s OleInitialize hr=0x%08X icc=%d",
+           modPath, static_cast<unsigned>(comGdiGuard.oleHr), iccOk ? 1 : 0);
     if (app.iniPath.size() >= 4 && _wcsicmp(app.iniPath.c_str() + app.iniPath.size() - 4, L".ini") == 0) {
         app.savedIniPath = app.iniPath.substr(0, app.iniPath.size() - 4) + L".saved.ini";
     } else {
@@ -5567,6 +5645,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
         SendMessageW(app.hwndTip, TTM_SETDELAYTIME, TTDT_RESHOW, 150);
         SendMessageW(app.hwndTip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 6000);
         SyncPanelTooltips(&app);
+        DndLog(L"hwndTip=%p tools=%d", static_cast<const void*>(app.hwndTip),
+               static_cast<int>(SendMessageW(app.hwndTip, TTM_GETTOOLCOUNT, 0, 0)));
+    } else {
+        DndLog(L"hwndTip creation failed err=%u", static_cast<unsigned>(GetLastError()));
     }
 
     app.hwndCal = CreateWindowExW(
