@@ -1637,6 +1637,25 @@ static HICON LoadScaledIcon(const std::wstring& path, int desiredSize) {
     if (path.empty()) return nullptr;
 
     std::wstring low = ToLowerW(path);
+    if (low == L"mailto:" || low.rfind(L"mailto:", 0) == 0 || low.find(L"://") != std::wstring::npos) {
+        wchar_t sysDir[MAX_PATH]{};
+        GetSystemDirectoryW(sysDir, MAX_PATH);
+        std::wstring shell32 = std::wstring(sysDir) + L"\\shell32.dll";
+        static PFN_PrivateExtractIconsW pExtract = nullptr;
+        static bool searched = false;
+        if (!searched) {
+            searched = true;
+            LoadProc(GetModuleHandleW(L"user32.dll"), "PrivateExtractIconsW", pExtract);
+        }
+        HICON hIcon = nullptr;
+        UINT iconId = 0;
+        if (pExtract) {
+            pExtract(shell32.c_str(), 15, desiredSize, desiredSize, &hIcon, &iconId, 1, 0);
+            if (hIcon) return hIcon;
+        }
+        return ExtractIconW(nullptr, shell32.c_str(), 15);
+    }
+
     if (low.size() >= 4 &&
         (low.compare(low.size() - 4, 4, L".exe") == 0 ||
          low.compare(low.size() - 4, 4, L".ico") == 0 ||
@@ -1826,13 +1845,42 @@ static void LoadDefaultsIfEmpty(AppState* app) {
     app->leftSlots.clear();
     app->rightSlots.clear();
 
-    // Solaris CDE defaults: 3 left slots + 5 right slots, completely empty
-    // User populates applications themselves (no auto-launched explorer.exe)
     app->leftSlots.resize(3);
     app->rightSlots.resize(5);
 
+    app->leftSlots[0].primary.label = L"Files";
+    app->leftSlots[0].primary.path = L"explorer.exe shell:MyComputerFolder";
     app->leftSlots[0].hasSubpanel = true;
+    PopulateItemIcons(app->leftSlots[0].primary);
+
+    app->leftSlots[1].primary.label = L"Editor";
+    app->leftSlots[1].primary.path = L"C:\\Windows\\System32\\notepad.exe";
     app->leftSlots[1].hasSubpanel = true;
+    PopulateItemIcons(app->leftSlots[1].primary);
+
+    app->leftSlots[2].primary.label = L"Control";
+    app->leftSlots[2].primary.path = L"C:\\Windows\\System32\\control.exe";
+    PopulateItemIcons(app->leftSlots[2].primary);
+
+    app->rightSlots[0].primary.label = L"Printers";
+    app->rightSlots[0].primary.path = L"explorer.exe shell:PrintersFolder";
+    PopulateItemIcons(app->rightSlots[0].primary);
+
+    app->rightSlots[1].primary.label = L"Terminal";
+    app->rightSlots[1].primary.path = L"C:\\Windows\\System32\\cmd.exe";
+    PopulateItemIcons(app->rightSlots[1].primary);
+
+    app->rightSlots[2].primary.label = L"Tasks";
+    app->rightSlots[2].primary.path = L"C:\\Windows\\System32\\taskmgr.exe";
+    PopulateItemIcons(app->rightSlots[2].primary);
+
+    app->rightSlots[3].primary.label = L"Paint";
+    app->rightSlots[3].primary.path = L"C:\\Windows\\System32\\mspaint.exe";
+    PopulateItemIcons(app->rightSlots[3].primary);
+
+    app->rightSlots[4].primary.label = L"Mail";
+    app->rightSlots[4].primary.path = L"mailto:";
+    PopulateItemIcons(app->rightSlots[4].primary);
 }
 
 static void SaveSlotIniSection(const wchar_t* ini, const wchar_t* sec, const MainSlot& slot) {
