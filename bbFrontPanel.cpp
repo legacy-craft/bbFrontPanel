@@ -35,6 +35,7 @@
 #include <shellapi.h>
 #include <psapi.h>
 #include <commdlg.h>
+#include <commctrl.h>
 
 #include <algorithm>
 #include <cmath>
@@ -4734,6 +4735,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     );
     if (!hwndMain) return 1;
     SetWindowTextW(hwndMain, L"bbFrontPanel");
+
+    HWND hwndTip = CreateWindowExW(
+        WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+        0, 0, 0, 0, hwndMain, nullptr, hInst, nullptr
+    );
+    if (hwndTip) {
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        ti.hwnd = hwndMain;
+        ti.uId = reinterpret_cast<UINT_PTR>(hwndMain);
+        ti.lpszText = LPSTR_TEXTCALLBACKW;
+        SendMessageW(hwndTip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        SendMessageW(hwndTip, TTM_SETMAXTIPWIDTH, 0, 300);
+    }
 
     app.hwndCal = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
