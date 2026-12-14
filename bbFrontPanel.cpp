@@ -36,6 +36,7 @@
 #include <psapi.h>
 #include <commdlg.h>
 #include <commctrl.h>
+#include <gdiplus.h>
 
 #include <algorithm>
 #include <cmath>
@@ -49,12 +50,15 @@
 #include <string>
 #include <vector>
 
+using namespace Gdiplus;
+
 #ifdef _MSC_VER
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdiplus.lib")
 #endif
 
 // ---------------------------------------------------------------------------
@@ -1634,6 +1638,104 @@ static void RefreshTheme(AppState* app) {
 // ---------------------------------------------------------------------------
 typedef UINT (WINAPI* PFN_PrivateExtractIconsW)(LPCWSTR, int, int, int, HICON*, UINT*, UINT, UINT);
 
+static std::wstring NormalizePath(const std::wstring& p) {
+    std::wstring low = ToLowerW(p);
+    if (low == L"control.exe printers" || low == L"control printers" || low == L"control.exe /printers") {
+        return L"explorer.exe shell:PrintersFolder";
+    }
+    return p;
+}
+
+static HICON LoadImageFileGdiplus(const std::wstring& path, int desiredSize) {
+    if (path.empty()) return nullptr;
+    Bitmap* bitmap = Bitmap::FromFile(path.c_str());
+    if (!bitmap || bitmap->GetLastStatus() != Ok) {
+        if (bitmap) delete bitmap;
+        return nullptr;
+    }
+    Bitmap* scaledBitmap = new Bitmap(desiredSize, desiredSize, PixelFormat32bppARGB);
+    Graphics g(scaledBitmap);
+    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    g.Clear(Color(0, 0, 0, 0));
+    g.DrawImage(bitmap, 0, 0, desiredSize, desiredSize);
+    HICON hIcon = nullptr;
+    scaledBitmap->GetHICON(&hIcon);
+    delete scaledBitmap;
+    delete bitmap;
+    return hIcon;
+}
+
+static bool ParseWslUncPath(const std::wstring& path, std::wstring& distroOut, std::wstring& linuxPathOut);
+static bool ParseWslDesktopFile(const std::wstring& desktopPath, struct DesktopEntryInfo& info);
+
+struct DesktopEntryInfo {
+    std::wstring name;
+    std::wstring exec;
+    std::wstring icon;
+};
+
+static HICON ResolveWslIcon(const std::wstring& path, int desiredSize) {
+    std::wstring distro, linuxPath;
+    if (!ParseWslUncPath(path, distro, linuxPath)) return nullptr;
+
+    DesktopEntryInfo dei{};
+    bool foundDei = false;
+
+    if (ToLowerW(path).rfind(L".desktop") == path.size() - 8) {
+        foundDei = ParseWslDesktopFile(path, dei);
+    } else {
+        size_t lastSlash = linuxPath.find_last_of(L'/');
+        if (lastSlash != std::wstring::npos) {
+            std::wstring binName = linuxPath.substr(lastSlash + 1);
+            std::wstring testDesk = L"\\\\wsl.localhost\\" + distro + L"\\usr\\share\\applications\\" + binName + L".desktop";
+            if (ParseWslDesktopFile(testDesk, dei)) {
+                foundDei = true;
+            }
+        }
+    }
+
+    if (foundDei && !dei.icon.empty()) {
+        std::wstring iconSpec = dei.icon;
+        if (!iconSpec.empty() && iconSpec[0] == L'/') {
+            std::wstring winUnc = L"\\\\wsl.localhost\\" + distro;
+            for (wchar_t ch : iconSpec) winUnc.push_back(ch == L'/' ? L'\\' : ch);
+            HICON hIc = LoadImageFileGdiplus(winUnc, desiredSize);
+            if (hIc) return hIc;
+            HICON hIc2 = LoadImageFileGdiplus(winUnc + L".png", desiredSize);
+            if (hIc2) return hIc2;
+            HICON hIc3 = LoadImageFileGdiplus(winUnc + L".xpm", desiredSize);
+            if (hIc3) return hIc3;
+        } else {
+            std::wstring baseDir = L"\\\\wsl.localhost\\" + distro + L"\\usr\\share\\";
+            std::vector<std::wstring> subDirs = {
+                L"pixmaps\\",
+                L"icons\\hicolor\\48x48\\apps\\",
+                L"icons\\hicolor\\32x32\\apps\\",
+                L"icons\\hicolor\\scalable\\apps\\",
+                L"icons\\gnome\\48x48\\apps\\"
+            };
+            std::vector<std::wstring> exts = { L".png", L".xpm", L".svg" };
+            for (const auto& sub : subDirs) {
+                for (const auto& ext : exts) {
+                    std::wstring fullUnc = baseDir + sub + iconSpec + ext;
+                    HICON hIc = LoadImageFileGdiplus(fullUnc, desiredSize);
+                    if (hIc) return hIc;
+                }
+            }
+        }
+    }
+
+    wchar_t sysDir[MAX_PATH]{};
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    std::wstring wslExe = std::wstring(sysDir) + L"\\wsl.exe";
+    SHFILEINFOW sfi{};
+    UINT flags = SHGFI_ICON | ((desiredSize <= 16) ? SHGFI_SMALLICON : SHGFI_LARGEICON);
+    if (SHGetFileInfoW(wslExe.c_str(), 0, &sfi, sizeof(sfi), flags) && sfi.hIcon) {
+        return sfi.hIcon;
+    }
+    return nullptr;
+}
+
 static HICON LoadScaledIcon(const std::wstring& path, int desiredSize) {
     if (path.empty()) return nullptr;
 
@@ -1675,19 +1777,15 @@ static HICON LoadScaledIcon(const std::wstring& path, int desiredSize) {
         }
     }
 
+    if (low.rfind(L"\\\\wsl.localhost\\", 0) == 0 || low.rfind(L"\\\\wsl$\\", 0) == 0) {
+        HICON hWslIc = ResolveWslIcon(path, desiredSize);
+        if (hWslIc) return hWslIc;
+    }
+
     SHFILEINFOW sfi{};
     UINT flags = SHGFI_ICON | ((desiredSize <= 16) ? SHGFI_SMALLICON : SHGFI_LARGEICON);
     if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), flags) && sfi.hIcon) {
         return sfi.hIcon;
-    }
-
-    if (low.rfind(L"\\\\wsl.localhost\\", 0) == 0 || low.rfind(L"\\\\wsl$\\", 0) == 0) {
-        wchar_t sysDir[MAX_PATH]{};
-        GetSystemDirectoryW(sysDir, MAX_PATH);
-        std::wstring wslExe = std::wstring(sysDir) + L"\\wsl.exe";
-        if (SHGetFileInfoW(wslExe.c_str(), 0, &sfi, sizeof(sfi), flags) && sfi.hIcon) {
-            return sfi.hIcon;
-        }
     }
 
     return nullptr;
@@ -1816,14 +1914,61 @@ static void TriggerActivityLed(AppState* app) {
     }
 }
 
+static bool ParseWslDesktopFile(const std::wstring& desktopPath, DesktopEntryInfo& info) {
+    std::string content;
+    if (!ReadFileBytes(desktopPath, content)) return false;
+
+    std::istringstream iss(content);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string trim = TrimA(line);
+        if (trim.empty() || trim[0] == '#' || trim[0] == ';') continue;
+        if (trim.rfind("Name=", 0) == 0 && info.name.empty()) {
+            info.name = Utf8OrAnsiToWide(TrimA(trim.substr(5)));
+        } else if (trim.rfind("Exec=", 0) == 0 && info.exec.empty()) {
+            std::string ex = TrimA(trim.substr(5));
+            static const std::vector<std::string> codes = { "%f", "%F", "%u", "%U", "%i", "%c", "%k", "@@", "%d", "%D", "%n", "%N", "%v", "%m" };
+            for (const auto& code : codes) {
+                size_t pos = 0;
+                while ((pos = ex.find(code, pos)) != std::string::npos) {
+                    ex.erase(pos, code.size());
+                }
+            }
+            info.exec = Utf8OrAnsiToWide(TrimA(ex));
+        } else if (trim.rfind("Icon=", 0) == 0 && info.icon.empty()) {
+            info.icon = Utf8OrAnsiToWide(TrimA(trim.substr(5)));
+        }
+    }
+    return !info.exec.empty();
+}
+
 static void LaunchTarget(AppState* app, const LaunchItem& item) {
     if (item.path.empty()) return;
     TriggerActivityLed(app);
 
     std::wstring distro, linuxPath;
     if (ParseWslUncPath(item.path, distro, linuxPath)) {
-        std::wstring args = L"-d \"" + distro + L"\" -- \"" + linuxPath + L"\"";
-        ShellExecuteW(app->hwndMain, L"open", L"wsl.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+        std::wstring cmdToRun = linuxPath;
+        if (ToLowerW(item.path).rfind(L".desktop") == item.path.size() - 8) {
+            DesktopEntryInfo dei{};
+            if (ParseWslDesktopFile(item.path, dei) && !dei.exec.empty()) {
+                cmdToRun = dei.exec;
+            }
+        }
+        std::wstring cmdLine = L"wsl.exe -d \"" + distro + L"\" -- " + cmdToRun;
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        std::vector<wchar_t> modCmd(cmdLine.begin(), cmdLine.end());
+        modCmd.push_back(L'\0');
+        CreateProcessW(nullptr, modCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi);
+        if (pi.hProcess) {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
         return;
     }
 
@@ -1910,7 +2055,7 @@ static void LoadSlotIniSection(const wchar_t* ini, const wchar_t* sec, MainSlot&
     GetPrivateProfileStringW(sec, L"Label", L"", strBuf, 2048, ini);
     slot.primary.label = strBuf;
     GetPrivateProfileStringW(sec, L"Path", L"", strBuf, 2048, ini);
-    slot.primary.path = strBuf;
+    slot.primary.path = NormalizePath(strBuf);
     int defaultHasSub = slot.primary.path.empty() ? 0 : 1;
     slot.hasSubpanel = (GetPrivateProfileIntW(sec, L"HasSubpanel", defaultHasSub, ini) != 0);
     if (!slot.primary.path.empty()) {
@@ -1928,7 +2073,7 @@ static void LoadSlotIniSection(const wchar_t* ini, const wchar_t* sec, MainSlot&
         GetPrivateProfileStringW(sec, kLabel, L"", strBuf, 2048, ini);
         sub.label = strBuf;
         GetPrivateProfileStringW(sec, kPath, L"", strBuf, 2048, ini);
-        sub.path = strBuf;
+        sub.path = NormalizePath(strBuf);
         if (!sub.path.empty()) {
             if (sub.label.empty()) sub.label = DeriveLabelFromPath(sub.path);
             PopulateItemIcons(sub);
@@ -4641,6 +4786,10 @@ static std::wstring ResolveIniPath(const std::wstring& exeDir) {
 // Application Entry Point
 // ---------------------------------------------------------------------------
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
+    GdiplusStartupInput gdiplusInput;
+    ULONG_PTR gdiplusToken = 0;
+    GdiplusStartup(&gdiplusToken, &gdiplusInput, nullptr);
+
     std::string cmd = lpCmdLine ? ToLowerA(lpCmdLine) : std::string();
     bool cliRestore = (cmd.find("--restore") != std::string::npos || cmd.find("/restore") != std::string::npos);
     bool cliReset = (cmd.find("--reset") != std::string::npos || cmd.find("/reset") != std::string::npos);
@@ -4776,6 +4925,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+    if (gdiplusToken) {
+        GdiplusShutdown(gdiplusToken);
     }
     return static_cast<int>(msg.wParam);
 }
