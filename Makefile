@@ -12,7 +12,7 @@ RES      := bbFrontPanel.res
 
 all: $(TARGET)
 
-$(RES): $(RC) bbFrontPanel.manifest
+$(RES): $(RC) bbFrontPanel.manifest bbFrontPanel.ico
 	$(WINDRES) $(RC) -O coff -o $(RES)
 
 $(TARGET): $(SRC) $(RES)

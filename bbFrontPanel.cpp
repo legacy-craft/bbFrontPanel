@@ -35,6 +35,7 @@
 #include <ole2.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <objbase.h>
 #include <psapi.h>
 #include <commdlg.h>
@@ -109,8 +110,10 @@ enum {
     IDM_SLOT_ADD_ICON,
     IDM_SLOT_DELETE_ICON,
     IDM_SLOT_SET_PROGRAM,
+    IDM_SLOT_SET_TRASH,
     IDM_SLOT_RENAME,
     IDM_SLOT_CLEAR_ICON,
+    IDM_EMPTY_TRASH,
 
     // Workspace button & Switch Position 3 context menu (Solaris CDE fppopwk1 / fpswitcon)
     IDM_WS_RENAME = 1201,
@@ -129,12 +132,13 @@ enum {
 
 // Timer IDs & single-instance restore message
 enum {
-    TIMER_CLOCK      = 1,
-    TIMER_ACTIVITY   = 2,
-    TIMER_BB_CHECK   = 3
+    TIMER_CLOCK       = 1,
+    TIMER_ACTIVITY    = 2,
+    TIMER_BB_CHECK    = 3,
+    TIMER_RECYCLE_BIN = 4,
+    TIMER_WS_LAUNCH   = 5
 };
 static constexpr UINT WM_APP_RESTORE_PANEL = WM_APP + 42;
-static constexpr UINT WM_APP_DROP_PATHS    = WM_APP + 43;
 
 // Layout geometry (Compact 32x32 CDE Front Panel proportions)
 static constexpr int PANEL_HEIGHT       = 64;
@@ -142,6 +146,7 @@ static constexpr int HANDLE_WIDTH       = 14;
 static constexpr int SLOT_WIDTH         = 42;
 static constexpr int SLOT_GAP           = 2;
 static constexpr int MAX_SLOTS_PER_SIDE = 12;
+static constexpr int MAX_WORKSPACES     = 16;
 static constexpr int SUBPANEL_WIDTH     = 204;
 static constexpr int SUBPANEL_TITLE_H   = 20;
 static constexpr int SUBPANEL_INSTALL_H = 34;
@@ -165,6 +170,9 @@ struct MainSlot {
     RECT iconRect{};
     HWND hwndSub = nullptr;
     int subHoverItem = -2; // -3 = close [-], -1 = Install Icon, >=0 = item index
+    bool subDetached = false;
+    POINT subDetachedPos{ 0, 0 };
+    POINT subAnchorPos{ 0, 0 };
 };
 
 enum BBTexType {
@@ -299,14 +307,16 @@ struct AppState {
     int posY = -1;
     bool anchorBottomCenter = true;
     int panelWidth = 675;
-    int activeWorkspace = 0; // 0..3
+    int activeWorkspace = 0;
     bool useCdeColors = true;
-    std::wstring wsNames[4] = { L"One", L"Two", L"Three", L"Four" };
-    std::wstring customWsNames[4] = { L"One", L"Two", L"Three", L"Four" };
+    bool debugLog = false;
+    std::vector<std::wstring> wsNames = { L"One", L"Two", L"Three", L"Four" };
+    std::vector<std::wstring> customWsNames = { L"One", L"Two", L"Three", L"Four" };
 
     std::vector<MainSlot> leftSlots;
     std::vector<MainSlot> rightSlots;
     LaunchItem switchPos3; // Optional custom control for Switch Position 3 (Blank by default)
+    std::vector<std::wstring> pendingWsLaunchPaths;
 
     int subContextSide = -1;
     int subContextSlot = -1;
@@ -320,6 +330,8 @@ struct AppState {
     HitTarget pressedTarget{};
     bool trackingMouse = false;
     bool activityBusy = false;
+    bool recycleBinFull = false;
+    bool recycleBinQueried = false;
 
     RECT winMenuBtnRect{};
     RECT minBtnRect{};
@@ -334,7 +346,7 @@ struct AppState {
     RECT switchBlankRect{};
     RECT activityRect{};
     RECT exitRect{};
-    RECT wsRects[4]{};
+    std::vector<RECT> wsRects;
 
     // Calendar popup state
     int calViewYear = 2026;
@@ -352,6 +364,9 @@ struct AppState {
     HFONT hFontCalDay = nullptr;
 };
 
+static void ComputeLayout(AppState* app);
+static void RelayoutAndResizePanel(AppState* app);
+
 // ---------------------------------------------------------------------------
 // Dynamic Advapi32 Registry Helpers (no extra -ladvapi32 linker flag needed)
 // ---------------------------------------------------------------------------
@@ -359,9 +374,15 @@ typedef LONG (WINAPI* PFN_RegOpenKeyExW)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
 typedef LONG (WINAPI* PFN_RegQueryValueExW)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
 typedef LONG (WINAPI* PFN_RegCloseKey)(HKEY);
 
+static bool g_dndLogEnabled = false;
 static std::wstring g_dndLogPath;
 
-static void InitDndLogPath(const std::wstring& iniPath) {
+static void InitDndLogPath(const std::wstring& iniPath, bool enabled) {
+    g_dndLogEnabled = enabled;
+    if (!enabled) {
+        g_dndLogPath.clear();
+        return;
+    }
     if (iniPath.size() >= 4 && _wcsicmp(iniPath.c_str() + iniPath.size() - 4, L".ini") == 0) {
         g_dndLogPath = iniPath.substr(0, iniPath.size() - 4) + L".log";
     } else {
@@ -373,7 +394,7 @@ static void InitDndLogPath(const std::wstring& iniPath) {
 }
 
 static void DndLog(const wchar_t* fmt, ...) {
-    if (g_dndLogPath.empty()) return;
+    if (!g_dndLogEnabled || g_dndLogPath.empty()) return;
     wchar_t wbuf[1024]{};
     va_list ap;
     va_start(ap, fmt);
@@ -399,6 +420,21 @@ static void DndLog(const wchar_t* fmt, ...) {
         DWORD written = 0;
         WriteFile(h, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
         CloseHandle(h);
+    }
+}
+
+static void LogShellExecuteFailure(const wchar_t* context, const wchar_t* verb,
+                                   const wchar_t* target, const wchar_t* args, HINSTANCE hRes) {
+    long long code = static_cast<long long>(reinterpret_cast<INT_PTR>(hRes));
+    if (code <= 32) {
+        DWORD err = GetLastError();
+        DndLog(L"ShellExecuteW failed [%s] rc=%lld err=%u verb=%s target=%s args=%s",
+               context ? context : L"",
+               code,
+               static_cast<unsigned>(err),
+               verb ? verb : L"(default)",
+               target ? target : L"",
+               args ? args : L"");
     }
 }
 
@@ -458,6 +494,32 @@ static bool ReadRegBinary(HKEY root, const wchar_t* subKey, const wchar_t* value
     }
     out.resize(cb);
     return true;
+}
+
+static bool ReadRegString(HKEY root, const wchar_t* subKey, const wchar_t* valueName, std::wstring& out) {
+    static RegApi reg;
+    if (!reg.valid()) return false;
+    HKEY hk = nullptr;
+    if (reg.openKey(root, subKey, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
+    DWORD type = 0, cb = 0;
+    if (reg.queryVal(hk, valueName, nullptr, &type, nullptr, &cb) != ERROR_SUCCESS ||
+        cb == 0 || (type != REG_SZ && type != REG_EXPAND_SZ)) {
+        reg.closeKey(hk);
+        return false;
+    }
+    std::vector<wchar_t> buf(cb / sizeof(wchar_t) + 2, L'\0');
+    LONG rc = reg.queryVal(hk, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &cb);
+    reg.closeKey(hk);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return false;
+    std::wstring raw(buf.data());
+    if (type == REG_EXPAND_SZ) {
+        wchar_t expBuf[MAX_PATH * 2]{};
+        if (ExpandEnvironmentStringsW(raw.c_str(), expBuf, MAX_PATH * 2) > 0) {
+            raw = expBuf;
+        }
+    }
+    out = raw;
+    return !out.empty();
 }
 
 // ---------------------------------------------------------------------------
@@ -1057,16 +1119,17 @@ static bool GetBBLeanRcPath(HWND hBB, std::wstring& outDir, std::wstring& outRcP
     return true;
 }
 
-static void ParseWorkspaceNamesList(const std::string& raw, std::wstring outNames[4]) {
+static void ParseWorkspaceNamesList(const std::string& raw, std::vector<std::wstring>& outNames) {
+    outNames.clear();
     std::stringstream ss(raw);
     std::string item;
-    int idx = 0;
-    while (std::getline(ss, item, ',') && idx < 4) {
+    while (std::getline(ss, item, ',') && static_cast<int>(outNames.size()) < MAX_WORKSPACES) {
         std::string t = TrimA(item);
         if (!t.empty()) {
-            outNames[idx] = Utf8OrAnsiToWide(t);
+            outNames.push_back(Utf8OrAnsiToWide(t));
+        } else {
+            outNames.push_back(L"");
         }
-        ++idx;
     }
 }
 
@@ -1090,10 +1153,36 @@ static bool IsWorkspaceNamesKey(const std::string& keyLower) {
     return false;
 }
 
-static bool ReadBBLeanWorkspaceNamesFromRcText(const std::string& rcContent, std::wstring outNames[4]) {
+static bool IsWorkspacesCountKey(const std::string& keyLower) {
+    if (keyLower == "session.screen0.workspaces" ||
+        keyLower == "session.workspaces" ||
+        keyLower == "workspaces") {
+        return true;
+    }
+    const std::string suf = ".workspaces";
+    return keyLower.size() > suf.size() &&
+           keyLower.compare(keyLower.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+static std::wstring FormatWorkspaceButtonName(const std::wstring& raw, int index) {
+    if (raw.empty()) {
+        static const wchar_t* defNames[8] = {
+            L"One", L"Two", L"Three", L"Four", L"Five", L"Six", L"Seven", L"Eight"
+        };
+        if (index >= 0 && index < 8) return defNames[index];
+        return L"WS " + std::to_wstring(index + 1);
+    }
+    return raw;
+}
+
+static bool ReadBBLeanWorkspaceNamesFromRcText(const std::string& rcContent,
+                                               std::vector<std::wstring>& outNames,
+                                               int& outCount) {
     std::istringstream rcStream(rcContent);
     std::string line;
     bool firstLine = true;
+    bool foundNames = false;
+    bool foundCount = false;
     while (std::getline(rcStream, line)) {
         if (firstLine) {
             firstLine = false;
@@ -1109,43 +1198,51 @@ static bool ReadBBLeanWorkspaceNamesFromRcText(const std::string& rcContent, std
         size_t colon = clean.find(':');
         if (colon == std::string::npos) continue;
         std::string key = ToLowerA(TrimA(clean.substr(0, colon)));
-        if (IsWorkspaceNamesKey(key)) {
-            std::string val = TrimA(clean.substr(colon + 1));
-            if (!val.empty()) {
-                ParseWorkspaceNamesList(val, outNames);
-                return true;
+        std::string val = TrimA(clean.substr(colon + 1));
+        if (IsWorkspacesCountKey(key)) {
+            int cnt = std::atoi(val.c_str());
+            if (cnt >= 1 && cnt <= MAX_WORKSPACES) {
+                outCount = cnt;
+                foundCount = true;
             }
+        } else if (IsWorkspaceNamesKey(key) && !val.empty()) {
+            ParseWorkspaceNamesList(val, outNames);
+            foundNames = true;
         }
     }
-    return false;
-}
-
-static std::wstring FormatWorkspaceButtonName(const std::wstring& raw, int index) {
-    if (raw.empty()) {
-        static const wchar_t* defNames[4] = { L"One", L"Two", L"Three", L"Four" };
-        return (index >= 0 && index < 4) ? defNames[index] : L"WS";
-    }
-    return raw;
+    return foundNames || foundCount;
 }
 
 static bool ReadBBLeanWorkspaceNamesFromDir(const std::wstring& bbDir, const std::string& primaryRcContent,
-                                             std::wstring outNames[4]) {
-    outNames[0] = L"One";
-    outNames[1] = L"Two";
-    outNames[2] = L"Three";
-    outNames[3] = L"Four";
+                                             std::vector<std::wstring>& outNames) {
+    std::vector<std::wstring> parsedNames;
+    int parsedCount = 0;
+    bool found = false;
 
-    if (!primaryRcContent.empty() && ReadBBLeanWorkspaceNamesFromRcText(primaryRcContent, outNames)) {
-        return true;
-    }
-    static const wchar_t* extraFiles[3] = { L"\\extensions.rc", L"\\bblean.rc", L"\\bbLean.rc" };
-    for (const wchar_t* fname : extraFiles) {
-        std::string extra;
-        if (ReadFileBytes(bbDir + fname, extra) && ReadBBLeanWorkspaceNamesFromRcText(extra, outNames)) {
-            return true;
+    if (!primaryRcContent.empty() && ReadBBLeanWorkspaceNamesFromRcText(primaryRcContent, parsedNames, parsedCount)) {
+        found = true;
+    } else {
+        static const wchar_t* extraFiles[3] = { L"\\extensions.rc", L"\\bblean.rc", L"\\bbLean.rc" };
+        for (const wchar_t* fname : extraFiles) {
+            std::string extra;
+            if (ReadFileBytes(bbDir + fname, extra) &&
+                ReadBBLeanWorkspaceNamesFromRcText(extra, parsedNames, parsedCount)) {
+                found = true;
+                break;
+            }
         }
     }
-    return false;
+
+    int targetCount = parsedCount > 0
+        ? std::max(1, std::min(MAX_WORKSPACES, parsedCount))
+        : (!parsedNames.empty() ? std::max(1, std::min(MAX_WORKSPACES, static_cast<int>(parsedNames.size()))) : 4);
+
+    outNames.resize(static_cast<size_t>(targetCount));
+    for (int i = 0; i < targetCount; ++i) {
+        std::wstring raw = (i < static_cast<int>(parsedNames.size())) ? parsedNames[static_cast<size_t>(i)] : L"";
+        outNames[static_cast<size_t>(i)] = FormatWorkspaceButtonName(raw, i);
+    }
+    return found;
 }
 
 static void SyncBBLeanWorkspaceNamesFromRc(AppState* app, bool force) {
@@ -1165,18 +1262,19 @@ static void SyncBBLeanWorkspaceNamesFromRc(AppState* app, bool force) {
     app->bbRcLastWrite = fad.ftLastWriteTime;
     app->hasBbRcTime = true;
 
-    std::wstring nextNames[4];
+    std::vector<std::wstring> nextNames;
     ReadBBLeanWorkspaceNamesFromDir(bbDir, rcContent, nextNames);
 
-    bool changed = false;
-    for (int i = 0; i < 4; ++i) {
-        if (app->wsNames[i] != nextNames[i]) {
-            app->wsNames[i] = nextNames[i];
-            changed = true;
+    if (app->wsNames != nextNames) {
+        app->wsNames = std::move(nextNames);
+        if (!app->wsNames.empty() && app->activeWorkspace >= static_cast<int>(app->wsNames.size())) {
+            app->activeWorkspace = static_cast<int>(app->wsNames.size()) - 1;
         }
-    }
-    if (changed && app->hwndMain) {
-        InvalidateRect(app->hwndMain, &app->switchRect, FALSE);
+        if (app->hwndMain) {
+            RelayoutAndResizePanel(app);
+        } else {
+            ComputeLayout(app);
+        }
     }
 }
 
@@ -1207,6 +1305,7 @@ static void WriteBBLeanWorkspaceNamesToRc(AppState* app) {
         }
     }
 
+    int wsCount = static_cast<int>(app->wsNames.size());
     bool replaced = false;
     for (std::string& ln : lines) {
         std::string clean = TrimA(ln);
@@ -1221,14 +1320,14 @@ static void WriteBBLeanWorkspaceNamesToRc(AppState* app) {
             std::string item;
             int idx = 0;
             while (std::getline(vs, item, ',')) {
-                if (idx >= 4) extras.push_back(TrimA(item));
+                if (idx >= wsCount) extras.push_back(TrimA(item));
                 ++idx;
             }
 
             std::string newVal;
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < wsCount; ++i) {
                 if (i > 0) newVal += ", ";
-                std::wstring safe = app->wsNames[i];
+                std::wstring safe = app->wsNames[static_cast<size_t>(i)];
                 for (wchar_t& ch : safe) {
                     if (ch == L',') ch = L' ';
                 }
@@ -1248,9 +1347,9 @@ static void WriteBBLeanWorkspaceNamesToRc(AppState* app) {
 
     if (!replaced) {
         std::string newVal;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < wsCount; ++i) {
             if (i > 0) newVal += ", ";
-            std::wstring safe = app->wsNames[i];
+            std::wstring safe = app->wsNames[static_cast<size_t>(i)];
             for (wchar_t& ch : safe) {
                 if (ch == L',') ch = L' ';
             }
@@ -1359,7 +1458,11 @@ static bool ReadBBLeanStyle(HWND hBB, AppState* app, ThemePalette& out) {
     app->bbRcPath = rcPath;
 
     std::string rcContent;
-    if (!ReadFileBytes(rcPath, rcContent)) return false;
+    if (!ReadFileBytes(rcPath, rcContent)) {
+        DndLog(L"ReadBBLeanStyle failed to read rcPath=%s err=%u",
+               rcPath.c_str(), static_cast<unsigned>(GetLastError()));
+        return false;
+    }
 
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (GetFileAttributesExW(rcPath.c_str(), GetFileExInfoStandard, &fad)) {
@@ -1393,16 +1496,18 @@ static bool ReadBBLeanStyle(HWND hBB, AppState* app, ThemePalette& out) {
         }
     }
 
-    std::wstring parsedNames[4];
+    std::vector<std::wstring> parsedNames;
     ReadBBLeanWorkspaceNamesFromDir(bbDir, rcContent, parsedNames);
-    for (int i = 0; i < 4; ++i) {
-        app->wsNames[i] = parsedNames[i];
-    }
+    app->wsNames = std::move(parsedNames);
     if (styleRel.empty()) return false;
 
     std::wstring stylePath = ResolveBBPath(bbDir, styleRel);
     std::string styleContent;
-    if (!ReadFileBytes(stylePath, styleContent)) return false;
+    if (!ReadFileBytes(stylePath, styleContent)) {
+        DndLog(L"ReadBBLeanStyle failed to read stylePath=%s err=%u",
+               stylePath.c_str(), static_cast<unsigned>(GetLastError()));
+        return false;
+    }
 
     app->bbStylePath = stylePath;
     WIN32_FILE_ATTRIBUTE_DATA sfad{};
@@ -1668,13 +1773,21 @@ static void RefreshTheme(AppState* app) {
     }
     if (!bbLoaded) {
         next = app->useCdeColors ? BuildCdeClassicTheme() : BuildWindowsTheme();
-        for (int i = 0; i < 4; ++i) {
-            app->wsNames[i] = app->customWsNames[i];
+        app->wsNames = app->customWsNames;
+        if (app->wsNames.empty()) {
+            app->wsNames = { L"One", L"Two", L"Three", L"Four" };
         }
+    }
+    if (!app->wsNames.empty() && app->activeWorkspace >= static_cast<int>(app->wsNames.size())) {
+        app->activeWorkspace = static_cast<int>(app->wsNames.size()) - 1;
     }
     app->theme = next;
     RebuildFonts(app);
-    if (app->hwndMain) InvalidateRect(app->hwndMain, nullptr, FALSE);
+    if (app->hwndMain) {
+        RelayoutAndResizePanel(app);
+    } else {
+        ComputeLayout(app);
+    }
     for (const auto& s : app->leftSlots) {
         if (s.hwndSub && IsWindowVisible(s.hwndSub)) InvalidateRect(s.hwndSub, nullptr, FALSE);
     }
@@ -1689,6 +1802,32 @@ static void RefreshTheme(AppState* app) {
 // ---------------------------------------------------------------------------
 typedef UINT (WINAPI* PFN_PrivateExtractIconsW)(LPCWSTR, int, int, int, HICON*, UINT*, UINT, UINT);
 
+static bool IsTrashPath(const std::wstring& path) {
+    std::wstring low = ToLowerW(path);
+    return low == L"explorer.exe shell:recyclebinfolder" ||
+           low == L"shell:recyclebinfolder" ||
+           low == L"::{645ff040-5081-101b-9f08-00aa002f954e}" ||
+           low == L"explorer.exe ::{645ff040-5081-101b-9f08-00aa002f954e}";
+}
+
+static bool IsPrinterPath(const std::wstring& path) {
+    std::wstring low = ToLowerW(path);
+    return low.find(L"printersfolder") != std::wstring::npos ||
+           low == L"control.exe printers" ||
+           low == L"control printers";
+}
+
+static bool QueryRecycleBinHasItems() {
+    SHQUERYRBINFO rbInfo{};
+    rbInfo.cbSize = sizeof(rbInfo);
+    HRESULT hr = SHQueryRecycleBinW(nullptr, &rbInfo);
+    if (FAILED(hr)) {
+        DndLog(L"SHQueryRecycleBinW failed hr=0x%08X", static_cast<unsigned>(hr));
+        return false;
+    }
+    return rbInfo.i64NumItems > 0;
+}
+
 static std::wstring NormalizePath(const std::wstring& p) {
     std::wstring low = ToLowerW(p);
     if (low == L"control.exe printers" || low == L"control printers" || low == L"control.exe /printers") {
@@ -1701,6 +1840,9 @@ static HICON LoadImageFileGdiplus(const std::wstring& path, int desiredSize) {
     if (path.empty()) return nullptr;
     Gdiplus::Bitmap* bitmap = Gdiplus::Bitmap::FromFile(path.c_str());
     if (!bitmap || bitmap->GetLastStatus() != Gdiplus::Ok) {
+        Gdiplus::Status st = bitmap ? bitmap->GetLastStatus() : Gdiplus::OutOfMemory;
+        DndLog(L"LoadImageFileGdiplus Bitmap::FromFile failed status=%d err=%u path=%s",
+               static_cast<int>(st), static_cast<unsigned>(GetLastError()), path.c_str());
         if (bitmap) delete bitmap;
         return nullptr;
     }
@@ -1710,7 +1852,11 @@ static HICON LoadImageFileGdiplus(const std::wstring& path, int desiredSize) {
     g.Clear(Gdiplus::Color(0, 0, 0, 0));
     g.DrawImage(bitmap, 0, 0, desiredSize, desiredSize);
     HICON hIcon = nullptr;
-    scaledBitmap->GetHICON(&hIcon);
+    Gdiplus::Status iconSt = scaledBitmap->GetHICON(&hIcon);
+    if (iconSt != Gdiplus::Ok || !hIcon) {
+        DndLog(L"LoadImageFileGdiplus GetHICON failed status=%d path=%s",
+               static_cast<int>(iconSt), path.c_str());
+    }
     delete scaledBitmap;
     delete bitmap;
     return hIcon;
@@ -1835,7 +1981,10 @@ static HICON ExtractFromModuleIndex(const std::wstring& modPath, int iconIndex, 
         UINT count = pExtract(modPath.c_str(), iconIndex, desiredSize, desiredSize, &hIcon, &id, 1, 0);
         if (count >= 1 && hIcon) return hIcon;
     }
-    return ExtractIconW(nullptr, modPath.c_str(), static_cast<UINT>(iconIndex));
+    if (iconIndex < 0) return nullptr;
+    HICON hFallback = ExtractIconW(nullptr, modPath.c_str(), static_cast<UINT>(iconIndex));
+    if (reinterpret_cast<ULONG_PTR>(hFallback) <= 1) return nullptr;
+    return hFallback;
 }
 
 static bool TryResolveWslFromArgs(const std::wstring& args, const std::wstring& lnkPath, int desiredSize, HICON& outIcon) {
@@ -1898,11 +2047,14 @@ static HICON LoadShortcutIcon(const std::wstring& lnkPath, int desiredSize, int 
 
     HICON hIcon = nullptr;
     IShellLinkW* pShellLink = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
-                                   IID_IShellLinkW, reinterpret_cast<void**>(&pShellLink)))) {
+    HRESULT hrCo = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_IShellLinkW, reinterpret_cast<void**>(&pShellLink));
+    if (SUCCEEDED(hrCo)) {
         IPersistFile* pPersistFile = nullptr;
-        if (SUCCEEDED(pShellLink->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&pPersistFile)))) {
-            if (SUCCEEDED(pPersistFile->Load(lnkPath.c_str(), STGM_READ))) {
+        HRESULT hrQi = pShellLink->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&pPersistFile));
+        if (SUCCEEDED(hrQi)) {
+            HRESULT hrLoad = pPersistFile->Load(lnkPath.c_str(), STGM_READ);
+            if (SUCCEEDED(hrLoad)) {
                 wchar_t iconPath[MAX_PATH]{};
                 int iconIndex = 0;
                 if (SUCCEEDED(pShellLink->GetIconLocation(iconPath, MAX_PATH, &iconIndex)) && iconPath[0] != L'\0') {
@@ -1944,33 +2096,262 @@ static HICON LoadShortcutIcon(const std::wstring& lnkPath, int desiredSize, int 
                         }
                     }
                 }
+            } else {
+                DndLog(L"LoadShortcutIcon IPersistFile::Load failed hr=0x%08X path=%s",
+                       static_cast<unsigned>(hrLoad), lnkPath.c_str());
             }
             pPersistFile->Release();
+        } else {
+            DndLog(L"LoadShortcutIcon QueryInterface(IPersistFile) failed hr=0x%08X path=%s",
+                   static_cast<unsigned>(hrQi), lnkPath.c_str());
         }
         pShellLink->Release();
+    } else {
+        DndLog(L"LoadShortcutIcon CoCreateInstance(ShellLink) failed hr=0x%08X path=%s",
+               static_cast<unsigned>(hrCo), lnkPath.c_str());
     }
     return hIcon;
+}
+
+static HICON LoadStockIcon(UINT siid, int desiredSize) {
+    struct StockIconInfoLocal {
+        DWORD cbSize;
+        HICON hIcon;
+        int iSysImageIndex;
+        int iIcon;
+        WCHAR szPath[MAX_PATH];
+    };
+    typedef HRESULT (WINAPI* PFN_SHGetStockIconInfo)(UINT, UINT, StockIconInfoLocal*);
+    static PFN_SHGetStockIconInfo pStock = nullptr;
+    static bool searched = false;
+    if (!searched) {
+        searched = true;
+        LoadProc(GetModuleHandleW(L"shell32.dll"), "SHGetStockIconInfo", pStock);
+    }
+    if (pStock) {
+        static constexpr UINT kShgsiIcon = 0x000000100;
+        static constexpr UINT kShgsiLarge = 0x000000000;
+        static constexpr UINT kShgsiSmall = 0x000000001;
+        StockIconInfoLocal sii{};
+        sii.cbSize = sizeof(sii);
+        UINT flags = kShgsiIcon | ((desiredSize <= 16) ? kShgsiSmall : kShgsiLarge);
+        HRESULT hr = pStock(siid, flags, &sii);
+        if (SUCCEEDED(hr) && sii.hIcon) {
+            return sii.hIcon;
+        }
+        DndLog(L"SHGetStockIconInfo failed siid=%u hr=0x%08X", siid, static_cast<unsigned>(hr));
+    }
+    return nullptr;
+}
+
+static std::wstring ExtractExeFromCommand(const std::wstring& cmd) {
+    if (cmd.empty()) return L"";
+    size_t i = 0;
+    while (i < cmd.size() && (cmd[i] == L' ' || cmd[i] == L'\t')) ++i;
+    if (i >= cmd.size()) return L"";
+
+    std::wstring candidate;
+    if (cmd[i] == L'"') {
+        size_t endQ = cmd.find(L'"', i + 1);
+        if (endQ == std::wstring::npos) return L"";
+        candidate = cmd.substr(i + 1, endQ - i - 1);
+    } else {
+        std::wstring low = ToLowerW(cmd);
+        size_t exePos = low.find(L".exe", i);
+        if (exePos != std::wstring::npos) {
+            candidate = cmd.substr(i, exePos + 4 - i);
+        } else {
+            size_t endS = cmd.find_first_of(L" \t", i);
+            candidate = (endS == std::wstring::npos) ? cmd.substr(i) : cmd.substr(i, endS - i);
+        }
+    }
+
+    wchar_t expanded[MAX_PATH * 2]{};
+    if (ExpandEnvironmentStringsW(candidate.c_str(), expanded, MAX_PATH * 2) > 0) {
+        candidate = expanded;
+    }
+    std::wstring lowCand = ToLowerW(candidate);
+    if (lowCand.find(L"launchwinapp.exe") != std::wstring::npos) return L"";
+    DWORD attrs = GetFileAttributesW(candidate.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return L"";
+    return candidate;
+}
+
+static bool QueryAssocString(DWORD strType, const wchar_t* assoc, std::wstring& out) {
+    typedef HRESULT (WINAPI* PFN_AssocQueryStringW)(ASSOCF, ASSOCSTR, LPCWSTR, LPCWSTR, LPWSTR, DWORD*);
+    static HMODULE hShlwapi = nullptr;
+    static PFN_AssocQueryStringW pAssoc = nullptr;
+    static bool searched = false;
+    if (!searched) {
+        searched = true;
+        hShlwapi = LoadLibraryW(L"shlwapi.dll");
+        if (hShlwapi) {
+            LoadProc(hShlwapi, "AssocQueryStringW", pAssoc);
+        }
+    }
+    if (!pAssoc) return false;
+
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD cch = MAX_PATH * 2;
+    HRESULT hr = pAssoc(ASSOCF_NOTRUNCATE, static_cast<ASSOCSTR>(strType), assoc, L"open", buf, &cch);
+    if (SUCCEEDED(hr) && buf[0] != L'\0') {
+        out = buf;
+        return true;
+    }
+    return false;
+}
+
+static std::wstring ResolveProtocolExecutable(const wchar_t* scheme) {
+    if (!scheme || scheme[0] == L'\0') return L"";
+
+    std::wstring userChoiceKey = std::wstring(L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\") +
+                                 scheme + L"\\UserChoice";
+    std::wstring progId;
+    if (ReadRegString(HKEY_CURRENT_USER, userChoiceKey.c_str(), L"ProgId", progId)) {
+        std::wstring cmdKey = progId + L"\\shell\\open\\command";
+        std::wstring cmdVal;
+        if (ReadRegString(HKEY_CLASSES_ROOT, cmdKey.c_str(), nullptr, cmdVal)) {
+            std::wstring exe = ExtractExeFromCommand(cmdVal);
+            if (!exe.empty()) return exe;
+        }
+    }
+
+    std::wstring assocOut;
+    if (QueryAssocString(ASSOCSTR_COMMAND, scheme, assocOut)) {
+        std::wstring exe = ExtractExeFromCommand(assocOut);
+        if (!exe.empty()) return exe;
+    }
+    if (QueryAssocString(ASSOCSTR_EXECUTABLE, scheme, assocOut)) {
+        std::wstring exe = ExtractExeFromCommand(assocOut);
+        if (!exe.empty()) return exe;
+    }
+    return L"";
+}
+
+static HICON ResolveIconLocationSpec(const std::wstring& spec, int desiredSize) {
+    if (spec.empty() || spec[0] == L'@') return nullptr;
+
+    std::wstring clean = spec;
+    int iconIndex = 0;
+    size_t comma = clean.find_last_of(L',');
+    if (comma != std::wstring::npos) {
+        iconIndex = _wtoi(clean.substr(comma + 1).c_str());
+        clean = clean.substr(0, comma);
+    }
+    while (!clean.empty() && (clean.front() == L' ' || clean.front() == L'"')) clean.erase(clean.begin());
+    while (!clean.empty() && (clean.back() == L' ' || clean.back() == L'"')) clean.pop_back();
+    if (clean.empty()) return nullptr;
+
+    wchar_t expanded[MAX_PATH * 2]{};
+    if (ExpandEnvironmentStringsW(clean.c_str(), expanded, MAX_PATH * 2) > 0) {
+        clean = expanded;
+    }
+    DWORD attrs = GetFileAttributesW(clean.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return nullptr;
+    return ExtractFromModuleIndex(clean, iconIndex, desiredSize);
+}
+
+static HICON ResolveProtocolIcon(const wchar_t* scheme, int desiredSize) {
+    std::wstring exe = ResolveProtocolExecutable(scheme);
+    if (!exe.empty()) {
+        if (HICON hExe = ExtractFromModuleIndex(exe, 0, desiredSize)) {
+            return hExe;
+        }
+    }
+    std::wstring userChoiceKey = std::wstring(L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\") +
+                                 scheme + L"\\UserChoice";
+    std::wstring progId;
+    if (ReadRegString(HKEY_CURRENT_USER, userChoiceKey.c_str(), L"ProgId", progId)) {
+        std::wstring iconKey = progId + L"\\DefaultIcon";
+        std::wstring iconSpec;
+        if (ReadRegString(HKEY_CLASSES_ROOT, iconKey.c_str(), nullptr, iconSpec)) {
+            if (HICON hSpec = ResolveIconLocationSpec(iconSpec, desiredSize)) {
+                return hSpec;
+            }
+        }
+    }
+    std::wstring assocIcon;
+    if (QueryAssocString(ASSOCSTR_DEFAULTICON, scheme, assocIcon)) {
+        if (HICON hSpec = ResolveIconLocationSpec(assocIcon, desiredSize)) {
+            return hSpec;
+        }
+    }
+    return nullptr;
+}
+
+static std::wstring FriendlyBrowserLabel(const std::wstring& exePath) {
+    if (exePath.empty()) return L"Web Browser";
+    std::wstring low = ToLowerW(exePath);
+    size_t sl = low.find_last_of(L"\\/");
+    std::wstring base = (sl == std::wstring::npos) ? low : low.substr(sl + 1);
+    if (base == L"msedge.exe") return L"Microsoft Edge";
+    if (base == L"chrome.exe") return L"Google Chrome";
+    if (base == L"firefox.exe") return L"Firefox";
+    if (base == L"brave.exe") return L"Brave";
+    if (base == L"opera.exe") return L"Opera";
+    if (base == L"vivaldi.exe") return L"Vivaldi";
+    if (base == L"waterfox.exe") return L"Waterfox";
+    if (base == L"librewolf.exe") return L"LibreWolf";
+    if (base == L"zen.exe") return L"Zen Browser";
+    if (base == L"floorp.exe") return L"Floorp";
+    if (base == L"iexplore.exe") return L"Internet Explorer";
+    std::wstring lbl = DeriveLabelFromPath(exePath);
+    return lbl.empty() ? L"Web Browser" : lbl;
 }
 
 static HICON LoadScaledIcon(const std::wstring& path, int desiredSize, int depth) {
     if (path.empty()) return nullptr;
 
     std::wstring low = ToLowerW(path);
+    wchar_t sysDir[MAX_PATH]{};
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+
     if (low.rfind(L"explorer.exe ", 0) == 0) {
         wchar_t winDir[MAX_PATH]{};
         GetWindowsDirectoryW(winDir, MAX_PATH);
-        wchar_t sysDir[MAX_PATH]{};
-        GetSystemDirectoryW(sysDir, MAX_PATH);
         if (low.find(L"printersfolder") != std::wstring::npos) {
+            static constexpr UINT kSiidPrinter = 16;
+            if (HICON hPrinter = LoadStockIcon(kSiidPrinter, desiredSize)) {
+                return hPrinter;
+            }
             return ExtractFromModuleIndex(std::wstring(sysDir) + L"\\shell32.dll", 16, desiredSize);
         }
         return ExtractFromModuleIndex(std::wstring(winDir) + L"\\explorer.exe", 0, desiredSize);
     }
 
-    if (low == L"mailto:" || low.rfind(L"mailto:", 0) == 0 || low.find(L"://") != std::wstring::npos) {
-        wchar_t sysDir[MAX_PATH]{};
-        GetSystemDirectoryW(sysDir, MAX_PATH);
-        return ExtractFromModuleIndex(std::wstring(sysDir) + L"\\shell32.dll", 15, desiredSize);
+    if (low == L"control.exe" || (low.size() >= 12 && low.rfind(L"\\control.exe") == low.size() - 12)) {
+        if (HICON hCp = ExtractFromModuleIndex(std::wstring(sysDir) + L"\\imageres.dll", -27, desiredSize)) {
+            return hCp;
+        }
+        if (HICON hExe = ExtractFromModuleIndex(path, 0, desiredSize)) {
+            return hExe;
+        }
+        static constexpr UINT kSiidSettings = 106;
+        return LoadStockIcon(kSiidSettings, desiredSize);
+    }
+
+    if (low == L"mailto:" || low.rfind(L"mailto:", 0) == 0) {
+        if (HICON hMail = ResolveProtocolIcon(L"mailto", desiredSize)) {
+            return hMail;
+        }
+        return ExtractFromModuleIndex(std::wstring(sysDir) + L"\\shell32.dll", 265, desiredSize);
+    }
+
+    if (low.rfind(L"https://", 0) == 0 || low.rfind(L"http://", 0) == 0) {
+        if (HICON hWeb = ResolveProtocolIcon(L"https", desiredSize)) {
+            return hWeb;
+        }
+        static constexpr UINT kSiidInternet = 104;
+        static constexpr UINT kSiidWorld = 13;
+        if (HICON hNet = LoadStockIcon(kSiidInternet, desiredSize)) return hNet;
+        if (HICON hWorld = LoadStockIcon(kSiidWorld, desiredSize)) return hWorld;
+        return ExtractFromModuleIndex(std::wstring(sysDir) + L"\\shell32.dll", 13, desiredSize);
+    }
+
+    if (low.find(L"://") != std::wstring::npos) {
+        static constexpr UINT kSiidWorld = 13;
+        if (HICON hWorld = LoadStockIcon(kSiidWorld, desiredSize)) return hWorld;
+        return ExtractFromModuleIndex(std::wstring(sysDir) + L"\\shell32.dll", 13, desiredSize);
     }
 
     if (low.size() >= 4 &&
@@ -2005,6 +2386,17 @@ static HICON LoadScaledIcon(const std::wstring& path, int desiredSize, int depth
     return nullptr;
 }
 
+static HICON LoadRecycleBinIcon(bool full, int desiredSize) {
+    static constexpr UINT kSiidRecycler = 31;
+    static constexpr UINT kSiidRecyclerFull = 32;
+    if (HICON hStock = LoadStockIcon(full ? kSiidRecyclerFull : kSiidRecycler, desiredSize)) {
+        return hStock;
+    }
+    wchar_t sysDir[MAX_PATH]{};
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    return ExtractFromModuleIndex(std::wstring(sysDir) + L"\\shell32.dll", full ? 32 : 31, desiredSize);
+}
+
 static void FreeLaunchItemIcons(LaunchItem& item) {
     if (item.hIcon32) { DestroyIcon(item.hIcon32); item.hIcon32 = nullptr; }
     if (item.hIcon16) { DestroyIcon(item.hIcon16); item.hIcon16 = nullptr; }
@@ -2019,8 +2411,59 @@ static void FreeSlotIcons(MainSlot& slot) {
 
 static void PopulateItemIcons(LaunchItem& item) {
     FreeLaunchItemIcons(item);
+    if (IsTrashPath(item.path)) {
+        bool full = QueryRecycleBinHasItems();
+        item.hIcon32 = LoadRecycleBinIcon(full, 32);
+        item.hIcon16 = LoadRecycleBinIcon(full, 16);
+        return;
+    }
     item.hIcon32 = LoadScaledIcon(item.path, 32);
     item.hIcon16 = LoadScaledIcon(item.path, 16);
+    if (!item.path.empty() && !item.hIcon32 && !item.hIcon16) {
+        DndLog(L"PopulateItemIcons failed path=%s err=%u",
+               item.path.c_str(), static_cast<unsigned>(GetLastError()));
+    }
+}
+
+static void RefreshRecycleBinState(AppState* app, bool forceReloadIcons = false) {
+    if (!app) return;
+    bool isFull = QueryRecycleBinHasItems();
+    bool changed = !app->recycleBinQueried || (isFull != app->recycleBinFull) || forceReloadIcons;
+    app->recycleBinFull = isFull;
+    app->recycleBinQueried = true;
+    if (!changed) return;
+
+    auto updateItem = [&](LaunchItem& it) -> bool {
+        if (!IsTrashPath(it.path)) return false;
+        FreeLaunchItemIcons(it);
+        it.hIcon32 = LoadRecycleBinIcon(isFull, 32);
+        it.hIcon16 = LoadRecycleBinIcon(isFull, 16);
+        return true;
+    };
+
+    for (auto& s : app->leftSlots) {
+        if (updateItem(s.primary)) {
+            if (app->hwndMain) InvalidateRect(app->hwndMain, &s.iconRect, FALSE);
+        }
+        for (auto& sub : s.subItems) {
+            if (updateItem(sub) && s.hwndSub && IsWindowVisible(s.hwndSub)) {
+                InvalidateRect(s.hwndSub, nullptr, FALSE);
+            }
+        }
+    }
+    for (auto& s : app->rightSlots) {
+        if (updateItem(s.primary)) {
+            if (app->hwndMain) InvalidateRect(app->hwndMain, &s.iconRect, FALSE);
+        }
+        for (auto& sub : s.subItems) {
+            if (updateItem(sub) && s.hwndSub && IsWindowVisible(s.hwndSub)) {
+                InvalidateRect(s.hwndSub, nullptr, FALSE);
+            }
+        }
+    }
+    if (updateItem(app->switchPos3)) {
+        if (app->hwndMain) InvalidateRect(app->hwndMain, &app->switchBlankRect, FALSE);
+    }
 }
 
 static MainSlot* GetSlotPtr(AppState* app, int side, int index) {
@@ -2058,7 +2501,7 @@ static void CloseSlotSubpanel(AppState* app, MainSlot* slot);
 static void CloseAllSubpanels(AppState* app);
 static void RepositionOpenSubpanels(AppState* app);
 static void ComputeLayout(AppState* app);
-static void EnablePanelDropTarget(AppState* app, HWND hwnd, bool isSubpanel);
+static void EnablePanelDropTarget(HWND hwnd);
 static void DisablePanelDropTarget(HWND hwnd);
 
 static void EnsurePrimaryAtSubZero(MainSlot* slot, bool moveToFront) {
@@ -2085,6 +2528,7 @@ static void EnsurePrimaryAtSubZero(MainSlot* slot, bool moveToFront) {
 }
 
 static std::wstring DeriveLabelFromPath(const std::wstring& path) {
+    if (IsTrashPath(path)) return L"Trash";
     std::wstring clean = path;
     while (!clean.empty() && (clean.back() == L'\\' || clean.back() == L'/')) clean.pop_back();
     size_t slash = clean.find_last_of(L"\\/");
@@ -2097,13 +2541,16 @@ static std::wstring DeriveLabelFromPath(const std::wstring& path) {
         }
     }
     static const std::vector<std::wstring> distroSuffixes = {
-        L" (archlinux)", L" (ubuntu)", L" (debian)", L" (fedora)",
-        L" (manjaro)", L" (opensuse)", L" (mint)", L" (alpine)"
+        L" (archlinux)", L" (ubuntu)", L" (ubuntu-24.04)", L" (ubuntu-22.04)",
+        L" (ubuntu-20.04)", L" (debian)", L" (fedora)", L" (kali-linux)",
+        L" (manjaro)", L" (opensuse)", L" (opensuse-tumbleweed)", L" (opensuse-leap)",
+        L" (mint)", L" (alpine)"
     };
     for (const auto& suffix : distroSuffixes) {
         if (name.size() >= suffix.size() &&
             ToLowerW(name.substr(name.size() - suffix.size())) == ToLowerW(suffix)) {
             name = name.substr(0, name.size() - suffix.size());
+            while (!name.empty() && name.back() == L' ') name.pop_back();
             break;
         }
     }
@@ -2304,11 +2751,20 @@ static void LaunchTarget(AppState* app, const LaunchItem& item) {
         PROCESS_INFORMATION pi{};
         std::vector<wchar_t> modCmd(cmdLine.begin(), cmdLine.end());
         modCmd.push_back(L'\0');
-        CreateProcessW(nullptr, modCmd.data(), nullptr, nullptr, FALSE, createFlags, nullptr, nullptr, &si, &pi);
-        if (pi.hProcess) {
+        if (!CreateProcessW(nullptr, modCmd.data(), nullptr, nullptr, FALSE, createFlags, nullptr, nullptr, &si, &pi)) {
+            DndLog(L"CreateProcessW(WSL) failed err=%u cmd=%s",
+                   static_cast<unsigned>(GetLastError()), cmdLine.c_str());
+        } else if (pi.hProcess) {
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
         }
+        return;
+    }
+
+    if (IsTrashPath(item.path)) {
+        HINSTANCE rc = ShellExecuteW(app->hwndMain, L"open", L"explorer.exe",
+                                     L"shell:RecycleBinFolder", nullptr, SW_SHOWNORMAL);
+        LogShellExecuteFailure(L"LaunchTarget:Trash", L"open", L"explorer.exe", L"shell:RecycleBinFolder", rc);
         return;
     }
 
@@ -2316,8 +2772,10 @@ static void LaunchTarget(AppState* app, const LaunchItem& item) {
     if (low.rfind(L"explorer.exe ", 0) == 0) {
         std::wstring args = item.path.substr(13);
         while (!args.empty() && args.front() == L' ') args.erase(args.begin());
-        ShellExecuteW(app->hwndMain, L"open", L"explorer.exe",
-                      args.empty() ? nullptr : args.c_str(), nullptr, SW_SHOWNORMAL);
+        HINSTANCE rc = ShellExecuteW(app->hwndMain, L"open", L"explorer.exe",
+                                     args.empty() ? nullptr : args.c_str(), nullptr, SW_SHOWNORMAL);
+        LogShellExecuteFailure(L"LaunchTarget:Explorer", L"open", L"explorer.exe",
+                               args.empty() ? L"" : args.c_str(), rc);
         return;
     }
 
@@ -2328,8 +2786,12 @@ static void LaunchTarget(AppState* app, const LaunchItem& item) {
             workDir = item.path.substr(0, slash);
         }
     }
-    ShellExecuteW(app->hwndMain, nullptr, item.path.c_str(), nullptr,
-                  workDir.empty() ? nullptr : workDir.c_str(), SW_SHOWNORMAL);
+    const wchar_t* verb = (low.rfind(L"mailto:", 0) == 0 || low.find(L"://") != std::wstring::npos)
+                              ? L"open"
+                              : nullptr;
+    HINSTANCE rc = ShellExecuteW(app->hwndMain, verb, item.path.c_str(), nullptr,
+                                 workDir.empty() ? nullptr : workDir.c_str(), SW_SHOWNORMAL);
+    LogShellExecuteFailure(L"LaunchTarget", verb, item.path.c_str(), L"", rc);
 }
 
 // ---------------------------------------------------------------------------
@@ -2342,38 +2804,92 @@ static void LoadDefaultsIfEmpty(AppState* app) {
     app->leftSlots.resize(3);
     app->rightSlots.resize(5);
 
+    // Left 0: File Manager
     app->leftSlots[0].primary.label = L"Files";
     app->leftSlots[0].primary.path = L"explorer.exe shell:MyComputerFolder";
     app->leftSlots[0].hasSubpanel = true;
     PopulateItemIcons(app->leftSlots[0].primary);
+    EnsurePrimaryAtSubZero(&app->leftSlots[0], true);
 
-    app->leftSlots[1].primary.label = L"Editor";
+    // Left 1: Personal Applications (Notepad + Calculator & Terminal/CMD subpanel)
+    app->leftSlots[1].primary.label = L"Personal Apps";
     app->leftSlots[1].primary.path = L"C:\\Windows\\System32\\notepad.exe";
     app->leftSlots[1].hasSubpanel = true;
     PopulateItemIcons(app->leftSlots[1].primary);
+    EnsurePrimaryAtSubZero(&app->leftSlots[1], true);
 
-    app->leftSlots[2].primary.label = L"Control";
-    app->leftSlots[2].primary.path = L"C:\\Windows\\System32\\control.exe";
+    {
+        LaunchItem calc{};
+        calc.label = L"Calculator";
+        calc.path = L"C:\\Windows\\System32\\calc.exe";
+        PopulateItemIcons(calc);
+        app->leftSlots[1].subItems.push_back(calc);
+
+        std::wstring termPath = L"C:\\Windows\\System32\\cmd.exe";
+        std::wstring termLabel = L"Command Prompt";
+        wchar_t localApp[MAX_PATH]{};
+        if (GetEnvironmentVariableW(L"LOCALAPPDATA", localApp, MAX_PATH) > 0) {
+            std::wstring wt = std::wstring(localApp) + L"\\Microsoft\\WindowsApps\\wt.exe";
+            if (GetFileAttributesW(wt.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                HICON hWt = ExtractFromModuleIndex(wt, 0, 32);
+                if (hWt) {
+                    DestroyIcon(hWt);
+                    termPath = wt;
+                    termLabel = L"Terminal";
+                }
+            }
+        }
+        LaunchItem term{};
+        term.label = termLabel;
+        term.path = termPath;
+        PopulateItemIcons(term);
+        app->leftSlots[1].subItems.push_back(term);
+    }
+
+    // Left 2: Mail + Default Web Browser subpanel
+    app->leftSlots[2].primary.label = L"Mail";
+    app->leftSlots[2].primary.path = L"mailto:";
+    app->leftSlots[2].hasSubpanel = true;
     PopulateItemIcons(app->leftSlots[2].primary);
+    EnsurePrimaryAtSubZero(&app->leftSlots[2], true);
 
+    {
+        LaunchItem browser{};
+        std::wstring browserExe = ResolveProtocolExecutable(L"https");
+        if (!browserExe.empty()) {
+            browser.path = browserExe;
+            browser.label = FriendlyBrowserLabel(browserExe);
+        } else {
+            browser.path = L"https://";
+            browser.label = L"Web Browser";
+        }
+        PopulateItemIcons(browser);
+        app->leftSlots[2].subItems.push_back(browser);
+    }
+
+    // Right 0: Printers
     app->rightSlots[0].primary.label = L"Printers";
     app->rightSlots[0].primary.path = L"explorer.exe shell:PrintersFolder";
     PopulateItemIcons(app->rightSlots[0].primary);
 
-    app->rightSlots[1].primary.label = L"Terminal";
-    app->rightSlots[1].primary.path = L"C:\\Windows\\System32\\cmd.exe";
+    // Right 1: Style Manager / Settings (Control Panel)
+    app->rightSlots[1].primary.label = L"Settings";
+    app->rightSlots[1].primary.path = L"C:\\Windows\\System32\\control.exe";
     PopulateItemIcons(app->rightSlots[1].primary);
 
+    // Right 2: Application Manager / System (Task Manager)
     app->rightSlots[2].primary.label = L"Tasks";
     app->rightSlots[2].primary.path = L"C:\\Windows\\System32\\taskmgr.exe";
     PopulateItemIcons(app->rightSlots[2].primary);
 
-    app->rightSlots[3].primary.label = L"Paint";
-    app->rightSlots[3].primary.path = L"C:\\Windows\\System32\\mspaint.exe";
+    // Right 3: System Info (ex CDE Help)
+    app->rightSlots[3].primary.label = L"System Info";
+    app->rightSlots[3].primary.path = L"C:\\Windows\\System32\\msinfo32.exe";
     PopulateItemIcons(app->rightSlots[3].primary);
 
-    app->rightSlots[4].primary.label = L"Mail";
-    app->rightSlots[4].primary.path = L"mailto:";
+    // Right 4: Trash (Recycle Bin - rightmost slot)
+    app->rightSlots[4].primary.label = L"Trash";
+    app->rightSlots[4].primary.path = L"explorer.exe shell:RecycleBinFolder";
     PopulateItemIcons(app->rightSlots[4].primary);
 }
 
@@ -2437,11 +2953,14 @@ static void SaveConfigToPath(AppState* app, const wchar_t* ini) {
     wchar_t buf[64]{};
 
     _snwprintf(buf, 64, L"%d", app->posX);
-    WritePrivateProfileStringW(L"Window", L"PosX", buf, ini);
+    if (!WritePrivateProfileStringW(L"Window", L"PosX", buf, ini)) {
+        DndLog(L"SaveConfigToPath failed ini=%s err=%u", ini, static_cast<unsigned>(GetLastError()));
+    }
     _snwprintf(buf, 64, L"%d", app->posY);
     WritePrivateProfileStringW(L"Window", L"PosY", buf, ini);
     WritePrivateProfileStringW(L"Window", L"AnchorBottomCenter", app->anchorBottomCenter ? L"1" : L"0", ini);
     WritePrivateProfileStringW(L"Window", L"UseCdeColors", app->useCdeColors ? L"1" : L"0", ini);
+    WritePrivateProfileStringW(L"Window", L"DebugLog", app->debugLog ? L"1" : L"0", ini);
     _snwprintf(buf, 64, L"%d", app->activeWorkspace);
     WritePrivateProfileStringW(L"Window", L"ActiveWorkspace", buf, ini);
     _snwprintf(buf, 64, L"%d", static_cast<int>(app->leftSlots.size()));
@@ -2449,10 +2968,13 @@ static void SaveConfigToPath(AppState* app, const wchar_t* ini) {
     _snwprintf(buf, 64, L"%d", static_cast<int>(app->rightSlots.size()));
     WritePrivateProfileStringW(L"Window", L"RightCount", buf, ini);
 
-    for (int i = 0; i < 4; ++i) {
+    int wsCount = std::max(1, std::min(MAX_WORKSPACES, static_cast<int>(app->customWsNames.size())));
+    _snwprintf(buf, 64, L"%d", wsCount);
+    WritePrivateProfileStringW(L"Window", L"WsCount", buf, ini);
+    for (int i = 0; i < wsCount; ++i) {
         wchar_t key[32]{};
         _snwprintf(key, 32, L"WsName%d", i);
-        WritePrivateProfileStringW(L"Window", key, app->customWsNames[i].c_str(), ini);
+        WritePrivateProfileStringW(L"Window", key, app->customWsNames[static_cast<size_t>(i)].c_str(), ini);
     }
     WritePrivateProfileStringW(L"Window", L"SwitchPos3_Label", app->switchPos3.label.c_str(), ini);
     WritePrivateProfileStringW(L"Window", L"SwitchPos3_Path", app->switchPos3.path.c_str(), ini);
@@ -2485,7 +3007,10 @@ static void SaveConfig(AppState* app) {
 
 static bool LoadConfigFromPath(AppState* app, const wchar_t* ini) {
     DWORD attrs = GetFileAttributesW(ini);
-    if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        DndLog(L"LoadConfigFromPath not found ini=%s err=%u", ini, static_cast<unsigned>(GetLastError()));
+        return false;
+    }
 
     for (auto& s : app->leftSlots) {
         if (s.hwndSub) {
@@ -2514,17 +3039,23 @@ static bool LoadConfigFromPath(AppState* app, const wchar_t* ini) {
     int defAnchor = (app->posX < 0 || app->posY < 0) ? 1 : 0;
     app->anchorBottomCenter = (GetPrivateProfileIntW(L"Window", L"AnchorBottomCenter", defAnchor, ini) != 0);
     app->useCdeColors = (GetPrivateProfileIntW(L"Window", L"UseCdeColors", 1, ini) != 0);
-    app->activeWorkspace = std::max(0, std::min(3, static_cast<int>(
+    app->debugLog = (GetPrivateProfileIntW(L"Window", L"DebugLog", 0, ini) != 0);
+
+    int wsCount = std::max(1, std::min(MAX_WORKSPACES, static_cast<int>(
+        GetPrivateProfileIntW(L"Window", L"WsCount", 4, ini))));
+    app->activeWorkspace = std::max(0, std::min(MAX_WORKSPACES - 1, static_cast<int>(
         GetPrivateProfileIntW(L"Window", L"ActiveWorkspace", 0, ini))));
 
+    app->customWsNames.resize(static_cast<size_t>(wsCount));
+    app->wsNames.resize(static_cast<size_t>(wsCount));
     wchar_t wsBuf[128]{};
-    static const wchar_t* defWs[4] = { L"One", L"Two", L"Three", L"Four" };
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < wsCount; ++i) {
         wchar_t key[32]{};
         _snwprintf(key, 32, L"WsName%d", i);
-        GetPrivateProfileStringW(L"Window", key, defWs[i], wsBuf, 128, ini);
-        app->customWsNames[i] = (wsBuf[0] != L'\0') ? wsBuf : defWs[i];
-        app->wsNames[i] = app->customWsNames[i];
+        std::wstring defLbl = FormatWorkspaceButtonName(L"", i);
+        GetPrivateProfileStringW(L"Window", key, defLbl.c_str(), wsBuf, 128, ini);
+        app->customWsNames[static_cast<size_t>(i)] = (wsBuf[0] != L'\0') ? wsBuf : defLbl;
+        app->wsNames[static_cast<size_t>(i)] = app->customWsNames[static_cast<size_t>(i)];
     }
 
     wchar_t spBuf[2048]{};
@@ -2634,7 +3165,8 @@ static void SimulateWinCtrlArrow(bool rightArrow, int steps) {
 }
 
 static void SwitchWorkspace(AppState* app, int targetIdx) {
-    if (targetIdx < 0 || targetIdx > 3) return;
+    int wsCount = std::max(1, static_cast<int>(app->wsNames.size()));
+    if (targetIdx < 0 || targetIdx >= wsCount) return;
     TriggerActivityLed(app);
 
     if (app->hBB && IsWindow(app->hBB)) {
@@ -2656,14 +3188,14 @@ static void SwitchWorkspace(AppState* app, int targetIdx) {
 
         app->activeWorkspace = targetIdx;
     } else {
-        int realCur = app->activeWorkspace;
-        int totalWinDesks = 4;
-        if (QueryWindowsCurrentVirtualDesktop(realCur, totalWinDesks)) {
-            app->activeWorkspace = std::min(3, realCur);
+        int realCur = 0;
+        int totalWinDesks = 0;
+        if (QueryWindowsCurrentVirtualDesktop(realCur, totalWinDesks) && totalWinDesks > 1) {
+            int clampedCur = std::max(0, std::min(wsCount - 1, realCur));
+            int delta = targetIdx - clampedCur;
+            if (delta > 0) SimulateWinCtrlArrow(true, delta);
+            else if (delta < 0) SimulateWinCtrlArrow(false, -delta);
         }
-        int delta = targetIdx - realCur;
-        if (delta > 0) SimulateWinCtrlArrow(true, delta);
-        else if (delta < 0) SimulateWinCtrlArrow(false, -delta);
         app->activeWorkspace = targetIdx;
     }
 
@@ -2755,13 +3287,47 @@ static void SyncBBLeanConnection(AppState* app) {
             app->hasBbStyleTime = false;
             RefreshTheme(app);
         } else {
-            // Sync active Windows Virtual Desktop indicator when running standalone
+            // Sync with native Windows Virtual Desktops only when total > 1;
+            // otherwise keep pure stand-alone 4 CDE workspaces without overwriting activeWorkspace.
             int realCur = 0, total = 0;
-            if (QueryWindowsCurrentVirtualDesktop(realCur, total)) {
-                int clamped = realCur % 4;
-                if (clamped != app->activeWorkspace) {
-                    app->activeWorkspace = clamped;
-                    if (app->hwndMain) InvalidateRect(app->hwndMain, &app->switchRect, FALSE);
+            if (QueryWindowsCurrentVirtualDesktop(realCur, total) && total > 1) {
+                int targetCount = std::min(MAX_WORKSPACES, total);
+                bool resized = false;
+                if (targetCount != static_cast<int>(app->wsNames.size())) {
+                    std::vector<std::wstring> nextNames(static_cast<size_t>(targetCount));
+                    for (int i = 0; i < targetCount; ++i) {
+                        if (i < static_cast<int>(app->customWsNames.size()) && !app->customWsNames[static_cast<size_t>(i)].empty()) {
+                            nextNames[static_cast<size_t>(i)] = app->customWsNames[static_cast<size_t>(i)];
+                        } else {
+                            nextNames[static_cast<size_t>(i)] = FormatWorkspaceButtonName(L"", i);
+                        }
+                    }
+                    app->wsNames = std::move(nextNames);
+                    resized = true;
+                }
+                int clamped = std::max(0, std::min(targetCount - 1, realCur));
+                bool activeChanged = (clamped != app->activeWorkspace);
+                app->activeWorkspace = clamped;
+                if (resized) {
+                    RelayoutAndResizePanel(app);
+                } else if (activeChanged && app->hwndMain) {
+                    InvalidateRect(app->hwndMain, &app->switchRect, FALSE);
+                }
+            } else {
+                std::vector<std::wstring> fallback(4);
+                for (int i = 0; i < 4; ++i) {
+                    if (i < static_cast<int>(app->customWsNames.size()) && !app->customWsNames[static_cast<size_t>(i)].empty()) {
+                        fallback[static_cast<size_t>(i)] = app->customWsNames[static_cast<size_t>(i)];
+                    } else {
+                        fallback[static_cast<size_t>(i)] = FormatWorkspaceButtonName(L"", i);
+                    }
+                }
+                if (app->wsNames != fallback) {
+                    app->wsNames = std::move(fallback);
+                    if (app->activeWorkspace < 0 || app->activeWorkspace >= 4) {
+                        app->activeWorkspace = std::max(0, std::min(3, app->activeWorkspace));
+                    }
+                    RelayoutAndResizePanel(app);
                 }
             }
         }
@@ -2788,10 +3354,20 @@ static bool ReadRemoteBBStringNode(HANDLE hProc, uint64_t remotePtr, uint64_t& n
 }
 
 static void HandleBBDesktopInfo(AppState* app, LPARAM lParam) {
-    if (lParam >= 0 && lParam < 16) {
-        app->activeWorkspace = static_cast<int>(lParam) % 4;
+    if (lParam >= 0 && lParam < MAX_WORKSPACES) {
+        int idx = static_cast<int>(lParam);
+        app->activeWorkspace = idx;
         SyncBBLeanWorkspaceNamesFromRc(app, false);
-        if (app->hwndMain) InvalidateRect(app->hwndMain, &app->switchRect, FALSE);
+        if (idx >= static_cast<int>(app->wsNames.size())) {
+            int oldSz = static_cast<int>(app->wsNames.size());
+            app->wsNames.resize(static_cast<size_t>(idx + 1));
+            for (int i = oldSz; i <= idx; ++i) {
+                app->wsNames[static_cast<size_t>(i)] = FormatWorkspaceButtonName(L"", i);
+            }
+            RelayoutAndResizePanel(app);
+        } else if (app->hwndMain) {
+            InvalidateRect(app->hwndMain, &app->switchRect, FALSE);
+        }
         return;
     }
     if (!app->hBB || !IsWindow(app->hBB) || lParam == 0) return;
@@ -2808,28 +3384,70 @@ static void HandleBBDesktopInfo(AppState* app, LPARAM lParam) {
     if (ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(lParam), &info, sizeof(info), &bytesRead) &&
         bytesRead >= offsetof(BBDesktopInfo64, deskNamesPtr)) {
         if (info.isCurrent != 0 && info.number >= 0) {
-            app->activeWorkspace = info.number % 4;
-            if (info.name[0] != '\0' && app->activeWorkspace < 4) {
-                app->wsNames[app->activeWorkspace] = Utf8OrAnsiToWide(info.name);
-            }
-            bool gotList = false;
+            std::vector<std::wstring> remoteNames;
             if (bytesRead >= sizeof(BBDesktopInfo64) && info.deskNamesPtr != 0) {
                 uint64_t nodePtr = info.deskNamesPtr;
-                for (int i = 0; i < 4 && nodePtr != 0; ++i) {
+                for (int i = 0; i < MAX_WORKSPACES && nodePtr != 0; ++i) {
                     uint64_t nextPtr = 0;
                     std::string nodeStr;
                     if (!ReadRemoteBBStringNode(hProc, nodePtr, nextPtr, nodeStr)) break;
-                    if (!nodeStr.empty()) {
-                        app->wsNames[i] = Utf8OrAnsiToWide(nodeStr);
-                        gotList = true;
-                    }
+                    remoteNames.push_back(nodeStr.empty() ? L"" : Utf8OrAnsiToWide(nodeStr));
                     nodePtr = nextPtr;
                 }
             }
-            if (!gotList) {
-                SyncBBLeanWorkspaceNamesFromRc(app, false);
+
+            int totalDesks = 0;
+            if (info.ScreensX >= 1 && info.ScreensX <= MAX_WORKSPACES) {
+                totalDesks = info.ScreensX;
+            } else if (!remoteNames.empty()) {
+                totalDesks = std::min(MAX_WORKSPACES, static_cast<int>(remoteNames.size()));
+            } else if (!app->wsNames.empty()) {
+                totalDesks = static_cast<int>(app->wsNames.size());
+            } else {
+                totalDesks = 4;
             }
-            if (app->hwndMain) InvalidateRect(app->hwndMain, &app->switchRect, FALSE);
+            if (info.number >= totalDesks && info.number < MAX_WORKSPACES) {
+                totalDesks = info.number + 1;
+            }
+
+            std::vector<std::wstring> nextNames(static_cast<size_t>(totalDesks));
+            for (int i = 0; i < totalDesks; ++i) {
+                std::wstring cand;
+                if (i < static_cast<int>(remoteNames.size()) && !remoteNames[static_cast<size_t>(i)].empty()) {
+                    cand = remoteNames[static_cast<size_t>(i)];
+                } else if (i < static_cast<int>(app->wsNames.size()) && !app->wsNames[static_cast<size_t>(i)].empty()) {
+                    cand = app->wsNames[static_cast<size_t>(i)];
+                }
+                nextNames[static_cast<size_t>(i)] = FormatWorkspaceButtonName(cand, i);
+            }
+
+            int prevActive = app->activeWorkspace;
+            app->activeWorkspace = (info.number < totalDesks) ? info.number : 0;
+            if (info.name[0] != '\0' && app->activeWorkspace >= 0 && app->activeWorkspace < totalDesks) {
+                nextNames[static_cast<size_t>(app->activeWorkspace)] = Utf8OrAnsiToWide(info.name);
+            }
+
+            if (remoteNames.empty()) {
+                bool namesDiffer = (nextNames != app->wsNames);
+                if (namesDiffer) {
+                    app->wsNames = std::move(nextNames);
+                }
+                SyncBBLeanWorkspaceNamesFromRc(app, false);
+                if (namesDiffer && app->hwndMain) {
+                    RelayoutAndResizePanel(app);
+                } else if (prevActive != app->activeWorkspace && app->hwndMain) {
+                    InvalidateRect(app->hwndMain, &app->switchRect, FALSE);
+                }
+            } else if (nextNames != app->wsNames) {
+                app->wsNames = std::move(nextNames);
+                if (app->hwndMain) {
+                    RelayoutAndResizePanel(app);
+                } else {
+                    ComputeLayout(app);
+                }
+            } else if (prevActive != app->activeWorkspace && app->hwndMain) {
+                InvalidateRect(app->hwndMain, &app->switchRect, FALSE);
+            }
         }
     }
     CloseHandle(hProc);
@@ -2876,8 +3494,8 @@ static void SyncPanelTooltips(AppState* app) {
     AddTipTool(app->hwndTip, app->hwndMain, id++, app->lockRect);
     AddTipTool(app->hwndTip, app->hwndMain, id++, app->switchBlankRect);
     AddTipTool(app->hwndTip, app->hwndMain, id++, app->exitRect);
-    for (int i = 0; i < 4; ++i) {
-        AddTipTool(app->hwndTip, app->hwndMain, id++, app->wsRects[i]);
+    for (const auto& r : app->wsRects) {
+        AddTipTool(app->hwndTip, app->hwndMain, id++, r);
     }
     for (const auto& s : app->leftSlots) {
         AddTipTool(app->hwndTip, app->hwndMain, id++, s.iconRect);
@@ -2893,7 +3511,51 @@ static void SyncPanelTooltips(AppState* app) {
     }
 }
 
+static int MeasureWorkspaceButtonWidth(AppState* app) {
+    int wsCount = static_cast<int>(app->wsNames.size());
+    int maxTextW = 0;
+    HDC hdc = app->hwndMain ? GetDC(app->hwndMain) : CreateCompatibleDC(nullptr);
+    if (hdc) {
+        HFONT fontToUse = app->hFontSmall;
+        HFONT tempFont = nullptr;
+        if (!fontToUse) {
+            const wchar_t* face = app->theme.fontName.empty() ? L"Segoe UI" : app->theme.fontName.c_str();
+            tempFont = CreateFontW(-9, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
+            fontToUse = tempFont;
+        }
+        HGDIOBJ oldFont = fontToUse ? SelectObject(hdc, fontToUse) : nullptr;
+        for (int i = 0; i < wsCount; ++i) {
+            std::wstring disp = FormatWorkspaceButtonName(app->wsNames[static_cast<size_t>(i)], i);
+            SIZE sz{};
+            if (GetTextExtentPoint32W(hdc, disp.c_str(), static_cast<int>(disp.size()), &sz)) {
+                if (sz.cx > maxTextW) maxTextW = sz.cx;
+            } else {
+                RECT calcRc{ 0, 0, 0, 0 };
+                DrawTextW(hdc, disp.c_str(), -1, &calcRc, DT_SINGLELINE | DT_CALCRECT);
+                int tw = calcRc.right - calcRc.left;
+                if (tw > maxTextW) maxTextW = tw;
+            }
+        }
+        if (oldFont) SelectObject(hdc, oldFont);
+        if (tempFont) DeleteObject(tempFont);
+        if (app->hwndMain) ReleaseDC(app->hwndMain, hdc);
+        else DeleteDC(hdc);
+    }
+    // Minimum 48px, uniform +16px horizontal padding for 3D Motif bevels and pressed offset
+    return std::max(48, std::min(160, maxTextW + 16));
+}
+
 static void ComputeLayout(AppState* app) {
+    if (app->wsNames.empty()) {
+        app->wsNames = { L"One", L"Two", L"Three", L"Four" };
+    }
+    int wsCount = static_cast<int>(app->wsNames.size());
+    if (app->activeWorkspace < 0) {
+        app->activeWorkspace = 0;
+    }
+
     const int topY = 4;
     const int widgetH = PANEL_HEIGHT - 8; // 56px
     const int arrowH = 11;
@@ -2923,7 +3585,13 @@ static void ComputeLayout(AppState* app) {
 
     x += 2;
 
-    const int switchW = 184;
+    const int cols = (wsCount + 1) / 2;
+    const int wsW = MeasureWorkspaceButtonWidth(app);
+    const int wsH = 22;
+    const int wsGap = 4;
+    const int gridW = cols * wsW + (cols - 1) * wsGap;
+    const int switchW = 64 + gridW; // 5 + 22(lock) + 5 + gridW + 5 + 22(exit) + 5
+
     app->switchRect = { x, topY, x + switchW, topY + widgetH };
     {
         int sx = x + 5;
@@ -2933,15 +3601,17 @@ static void ComputeLayout(AppState* app) {
         app->switchBlankRect = { sx, sy + 26, sx + 22, sy + 48 };
 
         int wx = sx + 27;
-        int wsW = 58;
-        int wsH = 22;
-        app->wsRects[0] = { wx, sy, wx + wsW, sy + wsH };
-        app->wsRects[1] = { wx + wsW + 4, sy, wx + wsW * 2 + 4, sy + wsH };
-        app->wsRects[2] = { wx, sy + wsH + 4, wx + wsW, sy + wsH * 2 + 4 };
-        app->wsRects[3] = { wx + wsW + 4, sy + wsH + 4, wx + wsW * 2 + 4, sy + wsH * 2 + 4 };
+        app->wsRects.resize(static_cast<size_t>(wsCount));
+        for (int i = 0; i < wsCount; ++i) {
+            int row = i / cols;
+            int col = i % cols;
+            int bx = wx + col * (wsW + wsGap);
+            int by = sy + row * (wsH + wsGap);
+            app->wsRects[static_cast<size_t>(i)] = { bx, by, bx + wsW, by + wsH };
+        }
 
         // Position 2 (top-right): Busy/Activity LED; Position 4 (bottom-right): Exit icon (22x22)
-        int ex = wx + wsW * 2 + 9;
+        int ex = wx + gridW + 5;
         app->activityRect = { ex, sy, ex + 22, sy + 22 };
         app->exitRect     = { ex, sy + 26, ex + 22, sy + 48 };
     }
@@ -3336,16 +4006,21 @@ static void DrawSwitchBlock(HDC hdc, AppState* app) {
         DrawBevelEdge(hdc, ledBox, false, MixColor(th.panel.color, th.panel.colorTo, 0.5));
     }
 
-    // Tight recessed gutter behind the 2x2 workspace buttons only
-    RECT wsGridWell = {
-        app->wsRects[0].left - 2, app->wsRects[0].top - 2,
-        app->wsRects[3].right + 2, app->wsRects[3].bottom + 2
-    };
-    DrawStyledSurface(hdc, wsGridWell, th.switchWell, th.borderColor, true, true, th.is070);
+    // Tight recessed gutter behind the 2-row workspace button grid
+    if (!app->wsRects.empty()) {
+        RECT wsGridWell = {
+            app->lockRect.right + 3,
+            app->lockRect.top - 2,
+            app->exitRect.left - 3,
+            app->exitRect.bottom + 2
+        };
+        DrawStyledSurface(hdc, wsGridWell, th.switchWell, th.borderColor, true, true, th.is070);
+    }
 
     SetBkMode(hdc, TRANSPARENT);
     SelectObject(hdc, app->hFontSmall);
-    for (int i = 0; i < 4; ++i) {
+    int wsCount = static_cast<int>(app->wsRects.size());
+    for (int i = 0; i < wsCount; ++i) {
         HitTarget wsTgt{ HitZone::WsBtn, 0, i };
         bool isActive = (app->activeWorkspace == i);
         bool isPressed = (app->pressedTarget == wsTgt);
@@ -3359,12 +4034,14 @@ static void DrawSwitchBlock(HDC hdc, AppState* app) {
         COLORREF fg = isActive ? th.activeWsText : th.wsNormalText;
         COLORREF border = isActive ? th.activeWsOutline : th.borderColor;
 
-        DrawStyledSurface(hdc, app->wsRects[i], st, border, isActive || isPressed, true, th.is070);
+        DrawStyledSurface(hdc, app->wsRects[static_cast<size_t>(i)], st, border, isActive || isPressed, true, th.is070);
 
-        RECT textRc = app->wsRects[i];
+        RECT textRc = app->wsRects[static_cast<size_t>(i)];
+        InflateRect(&textRc, -3, 0);
         if (isActive || isPressed) OffsetRect(&textRc, 1, 1);
         SetTextColor(hdc, fg);
-        std::wstring displayName = FormatWorkspaceButtonName(app->wsNames[i], i);
+        std::wstring rawName = (i < static_cast<int>(app->wsNames.size())) ? app->wsNames[static_cast<size_t>(i)] : L"";
+        std::wstring displayName = FormatWorkspaceButtonName(rawName, i);
         DrawTextW(hdc, displayName.c_str(), -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
@@ -3483,6 +4160,28 @@ static void PaintMainPanel(HWND hwnd, AppState* app) {
 // ---------------------------------------------------------------------------
 // Independent Persistent Subpanel Popup Windows (CDE 1.2)
 // ---------------------------------------------------------------------------
+static POINT ComputeSubpanelAnchorPos(AppState* app, const MainSlot& slot, int subH) {
+    POINT pt{ slot.arrowRect.left, slot.arrowRect.top };
+    ClientToScreen(app->hwndMain, &pt);
+
+    int anchorX = pt.x - (SUBPANEL_WIDTH - (slot.arrowRect.right - slot.arrowRect.left)) / 2;
+    int anchorY = pt.y - subH - 2;
+
+    HMONITOR mon = MonitorFromWindow(app->hwndMain, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(MONITORINFO);
+    if (GetMonitorInfoW(mon, &mi)) {
+        if (anchorX < mi.rcWork.left) anchorX = mi.rcWork.left;
+        if (anchorX + SUBPANEL_WIDTH > mi.rcWork.right) anchorX = mi.rcWork.right - SUBPANEL_WIDTH;
+        if (anchorY < mi.rcWork.top) {
+            POINT ptBot{ slot.iconRect.left, slot.iconRect.bottom };
+            ClientToScreen(app->hwndMain, &ptBot);
+            anchorY = ptBot.y + 2;
+        }
+    }
+    return { anchorX, anchorY };
+}
+
 static void OpenOrUpdateSubpanel(AppState* app, int side, int slotIdx) {
     MainSlot* slotPtr = GetSlotPtr(app, side, slotIdx);
     if (!slotPtr || !slotPtr->hasSubpanel) return;
@@ -3490,7 +4189,7 @@ static void OpenOrUpdateSubpanel(AppState* app, int side, int slotIdx) {
 
     if (!slot.hwndSub) {
         slot.hwndSub = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_ACCEPTFILES,
             L"bbFrontPanelSubpanelClass",
             L"bbFrontPanelSubpanel",
             WS_POPUP,
@@ -3498,30 +4197,31 @@ static void OpenOrUpdateSubpanel(AppState* app, int side, int slotIdx) {
             app->hwndMain, nullptr, app->hInst, app
         );
         if (!slot.hwndSub) return;
-        EnablePanelDropTarget(app, slot.hwndSub, true);
+        EnablePanelDropTarget(slot.hwndSub);
     }
     slot.subHoverItem = -2;
 
     int itemCount = static_cast<int>(slot.subItems.size());
     int subH = SUBPANEL_TITLE_H + 6 + SUBPANEL_INSTALL_H + 6 + itemCount * (SUBPANEL_ITEM_H + 4) + 6;
 
-    POINT pt{ slot.arrowRect.left, slot.arrowRect.top };
-    ClientToScreen(app->hwndMain, &pt);
+    slot.subAnchorPos = ComputeSubpanelAnchorPos(app, slot, subH);
 
-    int x = pt.x - (SUBPANEL_WIDTH - (slot.arrowRect.right - slot.arrowRect.left)) / 2;
-    int y = pt.y - subH - 2;
-
-    HMONITOR mon = MonitorFromWindow(app->hwndMain, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(MONITORINFO);
-    if (GetMonitorInfoW(mon, &mi)) {
-        if (x < mi.rcWork.left) x = mi.rcWork.left;
-        if (x + SUBPANEL_WIDTH > mi.rcWork.right) x = mi.rcWork.right - SUBPANEL_WIDTH;
-        if (y < mi.rcWork.top) {
-            POINT ptBot{ slot.iconRect.left, slot.iconRect.bottom };
-            ClientToScreen(app->hwndMain, &ptBot);
-            y = ptBot.y + 2;
+    int x = slot.subAnchorPos.x;
+    int y = slot.subAnchorPos.y;
+    if (slot.subDetached) {
+        x = slot.subDetachedPos.x;
+        y = slot.subDetachedPos.y;
+        POINT checkPt{ x + SUBPANEL_WIDTH / 2, y + SUBPANEL_TITLE_H / 2 };
+        HMONITOR dMon = MonitorFromPoint(checkPt, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO dMi{};
+        dMi.cbSize = sizeof(dMi);
+        if (GetMonitorInfoW(dMon, &dMi)) {
+            if (x < dMi.rcWork.left) x = dMi.rcWork.left;
+            if (x + SUBPANEL_WIDTH > dMi.rcWork.right) x = dMi.rcWork.right - SUBPANEL_WIDTH;
+            if (y < dMi.rcWork.top) y = dMi.rcWork.top;
+            if (y + subH > dMi.rcWork.bottom) y = std::max(dMi.rcWork.top, dMi.rcWork.bottom - subH);
         }
+        slot.subDetachedPos = { x, y };
     }
 
     SetWindowPos(slot.hwndSub, HWND_TOPMOST, x, y, SUBPANEL_WIDTH, subH, SWP_SHOWWINDOW | SWP_NOACTIVATE);
@@ -3530,11 +4230,13 @@ static void OpenOrUpdateSubpanel(AppState* app, int side, int slotIdx) {
 }
 
 static void CloseSlotSubpanel(AppState* app, MainSlot* slot) {
-    if (!slot || !slot->hwndSub) return;
-    if (IsWindowVisible(slot->hwndSub)) {
+    if (!slot) return;
+    if (slot->hwndSub && IsWindowVisible(slot->hwndSub)) {
         ShowWindow(slot->hwndSub, SW_HIDE);
     }
     slot->subHoverItem = -2;
+    slot->subDetached = false;
+    slot->subDetachedPos = { 0, 0 };
     if (app && app->hwndMain) InvalidateRect(app->hwndMain, &slot->arrowRect, FALSE);
 }
 
@@ -3547,15 +4249,21 @@ static void CloseAllSubpanels(AppState* app) {
 
 static void RepositionOpenSubpanels(AppState* app) {
     if (!app) return;
-    for (size_t i = 0; i < app->leftSlots.size(); ++i) {
-        if (IsSubpanelOpen(app->leftSlots[i])) {
-            OpenOrUpdateSubpanel(app, 0, static_cast<int>(i));
+    auto syncSlot = [&](int side, size_t i, MainSlot& s) {
+        if (!IsSubpanelOpen(s)) return;
+        if (s.subDetached) {
+            int itemCount = static_cast<int>(s.subItems.size());
+            int subH = SUBPANEL_TITLE_H + 6 + SUBPANEL_INSTALL_H + 6 + itemCount * (SUBPANEL_ITEM_H + 4) + 6;
+            s.subAnchorPos = ComputeSubpanelAnchorPos(app, s, subH);
+        } else {
+            OpenOrUpdateSubpanel(app, side, static_cast<int>(i));
         }
+    };
+    for (size_t i = 0; i < app->leftSlots.size(); ++i) {
+        syncSlot(0, i, app->leftSlots[i]);
     }
     for (size_t i = 0; i < app->rightSlots.size(); ++i) {
-        if (IsSubpanelOpen(app->rightSlots[i])) {
-            OpenOrUpdateSubpanel(app, 1, static_cast<int>(i));
-        }
+        syncSlot(1, i, app->rightSlots[i]);
     }
 }
 
@@ -4037,22 +4745,144 @@ static bool BrowseForProgram(HWND owner, std::wstring& outPath) {
     return false;
 }
 
-struct PendingDrop {
-    std::vector<std::wstring> paths;
-    POINT dropPt{};
-    HWND sourceSubHwnd = nullptr;
-};
+static bool MovePathsToRecycleBin(HWND owner, const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return false;
+    std::wstring fromList;
+    for (const auto& p : paths) {
+        if (p.empty()) continue;
+        fromList += p;
+        fromList.push_back(L'\0');
+    }
+    if (fromList.empty()) return false;
+    fromList.push_back(L'\0'); // Double null-terminated as required by SHFILEOPSTRUCTW
+
+    SHFILEOPSTRUCTW op{};
+    op.hwnd = owner;
+    op.wFunc = FO_DELETE;
+    op.pFrom = fromList.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_WANTNUKEWARNING;
+    int rc = SHFileOperationW(&op);
+    if (rc != 0 && !op.fAnyOperationsAborted) {
+        DndLog(L"SHFileOperationW(FO_DELETE) failed rc=%d (0x%X) err=%u",
+               rc, static_cast<unsigned>(rc), static_cast<unsigned>(GetLastError()));
+    }
+    return (rc == 0 && !op.fAnyOperationsAborted);
+}
+
+static void ExecuteSlotDropAction(AppState* app, const LaunchItem& target, const std::vector<std::wstring>& paths) {
+    if (!app || target.path.empty() || paths.empty()) return;
+
+    if (IsTrashPath(target.path)) {
+        if (MovePathsToRecycleBin(app->hwndMain, paths)) {
+            TriggerActivityLed(app);
+        }
+        RefreshRecycleBinState(app, true);
+        return;
+    }
+
+    if (IsPrinterPath(target.path)) {
+        for (const auto& p : paths) {
+            if (!p.empty()) {
+                HINSTANCE rc = ShellExecuteW(nullptr, L"print", p.c_str(), nullptr, nullptr, SW_HIDE);
+                LogShellExecuteFailure(L"Drop:Printer", L"print", p.c_str(), L"", rc);
+            }
+        }
+        TriggerActivityLed(app);
+        return;
+    }
+
+    std::wstring low = ToLowerW(target.path);
+    if (low == L"explorer.exe" || low.rfind(L"explorer.exe ", 0) == 0 ||
+        (low.size() >= 13 && low.rfind(L"\\explorer.exe") == low.size() - 13)) {
+        for (const auto& p : paths) {
+            if (p.empty()) continue;
+            DWORD attrs = GetFileAttributesW(p.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                std::wstring arg = QuoteWinArg(p);
+                HINSTANCE rc = ShellExecuteW(app->hwndMain, L"open", L"explorer.exe",
+                                             arg.c_str(), nullptr, SW_SHOWNORMAL);
+                LogShellExecuteFailure(L"Drop:ExplorerDir", L"open", L"explorer.exe", arg.c_str(), rc);
+            } else {
+                std::wstring arg = L"/select," + QuoteWinArg(p);
+                HINSTANCE rc = ShellExecuteW(app->hwndMain, L"open", L"explorer.exe",
+                                             arg.c_str(), nullptr, SW_SHOWNORMAL);
+                LogShellExecuteFailure(L"Drop:ExplorerFile", L"open", L"explorer.exe", arg.c_str(), rc);
+            }
+        }
+        TriggerActivityLed(app);
+        return;
+    }
+
+    if (low == L"mailto:" || low.rfind(L"mailto:", 0) == 0) {
+        HINSTANCE rc = ShellExecuteW(nullptr, L"open", L"mailto:", nullptr, nullptr, SW_SHOWNORMAL);
+        LogShellExecuteFailure(L"Drop:Mailto", L"open", L"mailto:", L"", rc);
+        TriggerActivityLed(app);
+        return;
+    }
+
+    if (low.rfind(L"https://", 0) == 0 || low.rfind(L"http://", 0) == 0) {
+        for (const auto& p : paths) {
+            if (!p.empty()) {
+                HINSTANCE rc = ShellExecuteW(app->hwndMain, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                LogShellExecuteFailure(L"Drop:Browser", L"open", p.c_str(), L"", rc);
+            }
+        }
+        TriggerActivityLed(app);
+        return;
+    }
+
+    std::wstring distro, linuxPath;
+    if (ParseWslUncPath(target.path, distro, linuxPath)) {
+        LaunchTarget(app, target);
+        return;
+    }
+
+    std::wstring appWorkDir;
+    size_t slash = target.path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && (low.size() < 4 || low.rfind(L".lnk") != low.size() - 4)) {
+        appWorkDir = target.path.substr(0, slash);
+    }
+    const wchar_t* verb = (low.size() >= 4 && low.rfind(L".lnk") == low.size() - 4) ? nullptr : L"open";
+
+    for (const auto& p : paths) {
+        if (p.empty()) continue;
+        std::wstring fileWorkDir = appWorkDir;
+        size_t pSlash = p.find_last_of(L"\\/");
+        if (pSlash != std::wstring::npos) {
+            fileWorkDir = p.substr(0, pSlash);
+        }
+        std::wstring qArg = QuoteWinArg(p);
+        HINSTANCE rc = ShellExecuteW(app->hwndMain, verb, target.path.c_str(), qArg.c_str(),
+                                     fileWorkDir.empty() ? nullptr : fileWorkDir.c_str(), SW_SHOWNORMAL);
+        LogShellExecuteFailure(L"Drop:SlotApp", verb, target.path.c_str(), qArg.c_str(), rc);
+    }
+    TriggerActivityLed(app);
+}
 
 static void HandleDroppedPaths(AppState* app, const std::vector<std::wstring>& paths, POINT dropPt, HWND sourceSubHwnd) {
     if (!app || paths.empty()) return;
 
-    int targetSide = -1;
-    int targetSlot = -1;
-    bool asSubItem = (sourceSubHwnd != nullptr);
-
+    // CDE rule 1: Dropping onto an open subpanel adds items to that subpanel
     if (sourceSubHwnd != nullptr) {
-        FindSlotBySubHwnd(app, sourceSubHwnd, &targetSide, &targetSlot);
-    } else if (PtInRect(&app->switchBlankRect, dropPt)) {
+        int targetSide = -1;
+        int targetSlot = -1;
+        if (FindSlotBySubHwnd(app, sourceSubHwnd, &targetSide, &targetSlot) && targetSide >= 0 && targetSlot >= 0) {
+            for (const auto& p : paths) {
+                if (!p.empty()) {
+                    AddProgramToSlot(app, targetSide, targetSlot, p, true, false);
+                }
+            }
+            TriggerActivityLed(app);
+        }
+        return;
+    }
+
+    // Check Switch Position 3: execute action if occupied, populate only if empty
+    if (PtInRect(&app->switchBlankRect, dropPt)) {
+        if (!app->switchPos3.path.empty()) {
+            ExecuteSlotDropAction(app, app->switchPos3, paths);
+            return;
+        }
         const std::wstring& path = paths[0];
         if (!path.empty()) {
             FreeLaunchItemIcons(app->switchPos3);
@@ -4064,58 +4894,48 @@ static void HandleDroppedPaths(AppState* app, const std::vector<std::wstring>& p
             TriggerActivityLed(app);
         }
         return;
-    } else {
-        for (size_t i = 0; i < app->leftSlots.size(); ++i) {
-            if (PtInRect(&app->leftSlots[i].arrowRect, dropPt)) {
-                targetSide = 0; targetSlot = static_cast<int>(i); asSubItem = true; break;
-            }
-            if (PtInRect(&app->leftSlots[i].iconRect, dropPt)) {
-                targetSide = 0; targetSlot = static_cast<int>(i); break;
-            }
-        }
-        if (targetSide < 0) {
-            for (size_t i = 0; i < app->rightSlots.size(); ++i) {
-                if (PtInRect(&app->rightSlots[i].arrowRect, dropPt)) {
-                    targetSide = 1; targetSlot = static_cast<int>(i); asSubItem = true; break;
-                }
-                if (PtInRect(&app->rightSlots[i].iconRect, dropPt)) {
-                    targetSide = 1; targetSlot = static_cast<int>(i); break;
-                }
-            }
-        }
-        if (targetSide < 0) {
-            for (size_t i = 0; i < app->leftSlots.size(); ++i) {
-                if (app->leftSlots[i].primary.path.empty()) {
-                    targetSide = 0; targetSlot = static_cast<int>(i); break;
-                }
-            }
-        }
-        if (targetSide < 0) {
-            for (size_t i = 0; i < app->rightSlots.size(); ++i) {
-                if (app->rightSlots[i].primary.path.empty()) {
-                    targetSide = 1; targetSlot = static_cast<int>(i); break;
-                }
-            }
-        }
-        if (targetSide < 0 && static_cast<int>(app->rightSlots.size()) < MAX_SLOTS_PER_SIDE) {
-            int newIdx = static_cast<int>(app->rightSlots.size());
-            if (InsertSlotAt(app, 1, newIdx)) {
-                targetSide = 1;
-                targetSlot = newIdx;
-            }
+    }
+
+    // Check Workspace Switcher buttons: switch workspace and launch dropped app there
+    for (size_t i = 0; i < app->wsRects.size(); ++i) {
+        if (PtInRect(&app->wsRects[i], dropPt)) {
+            int targetWs = static_cast<int>(i);
+            SwitchWorkspace(app, targetWs);
+            app->pendingWsLaunchPaths = paths;
+            SetTimer(app->hwndMain, TIMER_WS_LAUNCH, 80, nullptr);
+            return;
         }
     }
 
-    if (targetSide >= 0 && targetSlot >= 0) {
-        for (size_t i = 0; i < paths.size(); ++i) {
-            if (paths[i].empty()) continue;
-            bool putInSub = asSubItem || (i > 0);
-            AddProgramToSlot(app, targetSide, targetSlot, paths[i], putInSub, !putInSub);
+    // CDE rule 2: Check main panel slots & subpanel arrow tabs.
+    // Dropping onto an occupied main slot NEVER replaces its icon; it executes the slot drop action.
+    for (int side = 0; side < 2; ++side) {
+        auto& vec = (side == 0) ? app->leftSlots : app->rightSlots;
+        for (size_t i = 0; i < vec.size(); ++i) {
+            if (vec[i].hasSubpanel && PtInRect(&vec[i].arrowRect, dropPt)) {
+                for (const auto& p : paths) {
+                    if (!p.empty()) {
+                        AddProgramToSlot(app, side, static_cast<int>(i), p, true, false);
+                    }
+                }
+                OpenOrUpdateSubpanel(app, side, static_cast<int>(i));
+                TriggerActivityLed(app);
+                return;
+            }
+            if (PtInRect(&vec[i].iconRect, dropPt)) {
+                if (!vec[i].primary.path.empty()) {
+                    ExecuteSlotDropAction(app, vec[i].primary, paths);
+                } else {
+                    for (size_t k = 0; k < paths.size(); ++k) {
+                        if (paths[k].empty()) continue;
+                        bool putInSub = (k > 0);
+                        AddProgramToSlot(app, side, static_cast<int>(i), paths[k], putInSub, false);
+                    }
+                    TriggerActivityLed(app);
+                }
+                return;
+            }
         }
-        if (asSubItem && sourceSubHwnd == nullptr) {
-            OpenOrUpdateSubpanel(app, targetSide, targetSlot);
-        }
-        TriggerActivityLed(app);
     }
 }
 
@@ -4134,182 +4954,12 @@ static void HandleDropFiles(AppState* app, HDROP hDrop, HWND sourceSubHwnd) {
         paths.push_back(std::move(path));
     }
     DragFinish(hDrop);
+    DndLog(L"HandleDropFiles subHwnd=%p count=%u first=%s",
+           static_cast<const void*>(sourceSubHwnd),
+           static_cast<unsigned>(paths.size()),
+           paths.empty() ? L"(none)" : paths[0].c_str());
     HandleDroppedPaths(app, paths, dropPt, sourceSubHwnd);
 }
-
-class PanelDropTarget final : public IDropTarget {
-    LONG refCount_ = 1;
-    AppState* app_ = nullptr;
-    HWND hwndTarget_ = nullptr;
-    bool isSubpanel_ = false;
-    bool canDrop_ = false;
-
-    static DWORD ChooseEffect(DWORD allowed) {
-        if (allowed & DROPEFFECT_COPY) return DROPEFFECT_COPY;
-        if (allowed & DROPEFFECT_LINK) return DROPEFFECT_LINK;
-        return DROPEFFECT_NONE;
-    }
-
-    static bool HasSupportedFormat(IDataObject* pDataObj) {
-        if (!pDataObj) return false;
-        FORMATETC fmteDrop = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-        HRESULT hrDrop = pDataObj->QueryGetData(&fmteDrop);
-        if (hrDrop == S_OK) {
-            DndLog(L"HasSupportedFormat: CF_HDROP -> S_OK");
-            return true;
-        }
-        static UINT cfIdList = RegisterClipboardFormatW(L"Shell IDList Array");
-        HRESULT hrId = E_FAIL;
-        if (cfIdList) {
-            FORMATETC fmteId = { static_cast<CLIPFORMAT>(cfIdList), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-            hrId = pDataObj->QueryGetData(&fmteId);
-            if (hrId == S_OK) {
-                DndLog(L"HasSupportedFormat: Shell IDList Array -> S_OK (CF_HDROP hr=0x%08X)", static_cast<unsigned>(hrDrop));
-                return true;
-            }
-        }
-        DndLog(L"HasSupportedFormat: unsupported (CF_HDROP hr=0x%08X, IDList hr=0x%08X)",
-               static_cast<unsigned>(hrDrop), static_cast<unsigned>(hrId));
-        return false;
-    }
-
-    static void ExtractPaths(IDataObject* pDataObj, std::vector<std::wstring>& outPaths) {
-        if (!pDataObj) return;
-        FORMATETC fmteDrop = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-        STGMEDIUM stgm{};
-        if (SUCCEEDED(pDataObj->GetData(&fmteDrop, &stgm))) {
-            if (stgm.tymed == TYMED_HGLOBAL && stgm.hGlobal) {
-                HDROP hDrop = static_cast<HDROP>(GlobalLock(stgm.hGlobal));
-                if (hDrop) {
-                    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
-                    for (UINT i = 0; i < count; ++i) {
-                        UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
-                        if (len > 0) {
-                            std::wstring p(len + 1, L'\0');
-                            DragQueryFileW(hDrop, i, &p[0], len + 1);
-                            p.resize(len);
-                            outPaths.push_back(std::move(p));
-                        }
-                    }
-                    GlobalUnlock(stgm.hGlobal);
-                }
-            }
-            ReleaseStgMedium(&stgm);
-        }
-        if (!outPaths.empty()) return;
-
-        static UINT cfIdList = RegisterClipboardFormatW(L"Shell IDList Array");
-        if (cfIdList) {
-            FORMATETC fmteId = { static_cast<CLIPFORMAT>(cfIdList), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-            STGMEDIUM stgmId{};
-            if (SUCCEEDED(pDataObj->GetData(&fmteId, &stgmId))) {
-                if (stgmId.tymed == TYMED_HGLOBAL && stgmId.hGlobal) {
-                    LPIDA pida = static_cast<LPIDA>(GlobalLock(stgmId.hGlobal));
-                    if (pida && pida->cidl > 0) {
-                        LPCITEMIDLIST pidlFolder = reinterpret_cast<LPCITEMIDLIST>(
-                            reinterpret_cast<const BYTE*>(pida) + pida->aoffset[0]);
-                        for (UINT i = 1; i <= pida->cidl; ++i) {
-                            LPCITEMIDLIST pidlChild = reinterpret_cast<LPCITEMIDLIST>(
-                                reinterpret_cast<const BYTE*>(pida) + pida->aoffset[i]);
-                            LPITEMIDLIST pidlFull = ILCombine(pidlFolder, pidlChild);
-                            if (pidlFull) {
-                                wchar_t pathBuf[MAX_PATH * 2]{};
-                                if (SHGetPathFromIDListW(pidlFull, pathBuf) && pathBuf[0] != L'\0') {
-                                    outPaths.emplace_back(pathBuf);
-                                }
-                                CoTaskMemFree(pidlFull);
-                            }
-                        }
-                    }
-                    if (pida) GlobalUnlock(stgmId.hGlobal);
-                }
-                ReleaseStgMedium(&stgmId);
-            }
-        }
-    }
-
-public:
-    PanelDropTarget(AppState* app, HWND hwnd, bool isSubpanel)
-        : app_(app), hwndTarget_(hwnd), isSubpanel_(isSubpanel) {}
-    ~PanelDropTarget() = default;
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
-            *ppv = static_cast<IDropTarget*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *ppv = nullptr;
-        DndLog(L"PanelDropTarget::QueryInterface unsupported riid=%08X", static_cast<unsigned>(riid.Data1));
-        return E_NOINTERFACE;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() override {
-        return static_cast<ULONG>(InterlockedIncrement(&refCount_));
-    }
-
-    ULONG STDMETHODCALLTYPE Release() override {
-        ULONG r = static_cast<ULONG>(InterlockedDecrement(&refCount_));
-        if (r == 0) delete this;
-        return r;
-    }
-
-    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) override {
-        (void)grfKeyState;
-        (void)pt;
-        DWORD inEff = pdwEffect ? *pdwEffect : 0;
-        canDrop_ = HasSupportedFormat(pDataObj);
-        DWORD outEff = canDrop_ ? ChooseEffect(inEff) : DROPEFFECT_NONE;
-        if (pdwEffect) {
-            *pdwEffect = outEff;
-        }
-        DndLog(L"PanelDropTarget::DragEnter sub=%d hwnd=%p canDrop=%d inEff=0x%X outEff=0x%X",
-               isSubpanel_ ? 1 : 0, static_cast<const void*>(hwndTarget_),
-               canDrop_ ? 1 : 0, static_cast<unsigned>(inEff), static_cast<unsigned>(outEff));
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE DragOver(DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) override {
-        (void)grfKeyState;
-        (void)pt;
-        if (pdwEffect) {
-            *pdwEffect = canDrop_ ? ChooseEffect(*pdwEffect) : DROPEFFECT_NONE;
-        }
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE DragLeave() override {
-        canDrop_ = false;
-        DndLog(L"PanelDropTarget::DragLeave sub=%d hwnd=%p", isSubpanel_ ? 1 : 0, static_cast<const void*>(hwndTarget_));
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) override {
-        (void)grfKeyState;
-        std::vector<std::wstring> paths;
-        ExtractPaths(pDataObj, paths);
-        DndLog(L"PanelDropTarget::Drop sub=%d hwnd=%p paths=%u first=%s",
-               isSubpanel_ ? 1 : 0, static_cast<const void*>(hwndTarget_),
-               static_cast<unsigned>(paths.size()),
-               paths.empty() ? L"(none)" : paths[0].c_str());
-        if (paths.empty() || !app_ || !app_->hwndMain) {
-            if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
-            return S_OK;
-        }
-
-        POINT clientPt{ pt.x, pt.y };
-        ScreenToClient(hwndTarget_, &clientPt);
-        auto* pending = new PendingDrop{ std::move(paths), clientPt, isSubpanel_ ? hwndTarget_ : nullptr };
-        if (!PostMessageW(app_->hwndMain, WM_APP_DROP_PATHS, 0, reinterpret_cast<LPARAM>(pending))) {
-            delete pending;
-        }
-        if (pdwEffect) {
-            *pdwEffect = ChooseEffect(*pdwEffect);
-        }
-        return S_OK;
-    }
-};
 
 static void AllowDropMessagesThroughUipi(HWND hwnd) {
     typedef BOOL (WINAPI* PFN_ChangeWindowMessageFilterEx)(HWND, UINT, DWORD, void*);
@@ -4328,23 +4978,16 @@ static void AllowDropMessagesThroughUipi(HWND hwnd) {
     }
 }
 
-static void EnablePanelDropTarget(AppState* app, HWND hwnd, bool isSubpanel) {
+static void EnablePanelDropTarget(HWND hwnd) {
     if (!hwnd) return;
     AllowDropMessagesThroughUipi(hwnd);
-    auto* target = new PanelDropTarget(app, hwnd, isSubpanel);
-    HRESULT hr = RegisterDragDrop(hwnd, target);
-    target->Release(); // RegisterDragDrop holds its own AddRef if S_OK
-    DndLog(L"EnablePanelDropTarget sub=%d hwnd=%p RegisterDragDrop hr=0x%08X",
-           isSubpanel ? 1 : 0, static_cast<const void*>(hwnd), static_cast<unsigned>(hr));
-    if (FAILED(hr)) {
-        DragAcceptFiles(hwnd, TRUE);
-        DndLog(L"EnablePanelDropTarget fallback DragAcceptFiles(TRUE) hwnd=%p", static_cast<const void*>(hwnd));
-    }
+    DragAcceptFiles(hwnd, TRUE);
+    DndLog(L"EnablePanelDropTarget DragAcceptFiles(TRUE) hwnd=%p", static_cast<const void*>(hwnd));
 }
 
 static void DisablePanelDropTarget(HWND hwnd) {
     if (hwnd && IsWindow(hwnd)) {
-        RevokeDragDrop(hwnd);
+        DragAcceptFiles(hwnd, FALSE);
     }
 }
 
@@ -4354,7 +4997,11 @@ static std::wstring GetTooltipTextForTarget(AppState* app, const HitTarget& ht) 
         case HitZone::SlotIcon: {
             MainSlot* slot = GetSlotPtr(app, ht.side, ht.index);
             if (!slot || slot->primary.path.empty()) return L"";
-            return !slot->primary.label.empty() ? slot->primary.label : DeriveLabelForItem(slot->primary.path);
+            std::wstring lbl = !slot->primary.label.empty() ? slot->primary.label : DeriveLabelForItem(slot->primary.path);
+            if (IsTrashPath(slot->primary.path)) {
+                lbl += app->recycleBinFull ? L" (Full)" : L" (Empty)";
+            }
+            return lbl;
         }
         case HitZone::SlotArrow: {
             MainSlot* slot = GetSlotPtr(app, ht.side, ht.index);
@@ -4362,12 +5009,18 @@ static std::wstring GetTooltipTextForTarget(AppState* app, const HitTarget& ht) 
             return slot->primary.label.empty() ? L"Subpanel" : (slot->primary.label + L" Subpanel");
         }
         case HitZone::WsBtn:
-            if (ht.index >= 0 && ht.index < 4) return app->wsNames[ht.index];
+            if (ht.index >= 0 && ht.index < static_cast<int>(app->wsNames.size())) {
+                return FormatWorkspaceButtonName(app->wsNames[static_cast<size_t>(ht.index)], ht.index);
+            }
             return L"";
-        case HitZone::SwitchBlank:
-            return !app->switchPos3.path.empty()
-                ? (!app->switchPos3.label.empty() ? app->switchPos3.label : DeriveLabelForItem(app->switchPos3.path))
-                : L"";
+        case HitZone::SwitchBlank: {
+            if (app->switchPos3.path.empty()) return L"";
+            std::wstring lbl = !app->switchPos3.label.empty() ? app->switchPos3.label : DeriveLabelForItem(app->switchPos3.path);
+            if (IsTrashPath(app->switchPos3.path)) {
+                lbl += app->recycleBinFull ? L" (Full)" : L" (Empty)";
+            }
+            return lbl;
+        }
         case HitZone::WinMenuBtn:   return L"Window Menu";
         case HitZone::MinimizeBtn:  return L"Minimize Panel";
         case HitZone::LockBtn:      return L"Lock Workstation";
@@ -4394,9 +5047,9 @@ static HitTarget HitTestMain(AppState* app, POINT pt) {
     if (PtInRect(&app->switchBlankRect, pt)) return { HitZone::SwitchBlank, 0, -1 };
     if (PtInRect(&app->exitRect, pt)) return { HitZone::ExitBtn, 0, -1 };
 
-    for (int i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < app->wsRects.size(); ++i) {
         if (PtInRect(&app->wsRects[i], pt)) {
-            return { HitZone::WsBtn, 0, i };
+            return { HitZone::WsBtn, 0, static_cast<int>(i) };
         }
     }
     for (size_t i = 0; i < app->leftSlots.size(); ++i) {
@@ -4452,7 +5105,8 @@ static void TriggerShutdownDialog(HWND hwndOwner) {
         PostMessageW(hTray, WM_CLOSE, 0, 0);
         return;
     }
-    ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/i", nullptr, SW_SHOW);
+    HINSTANCE rc = ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/i", nullptr, SW_SHOW);
+    LogShellExecuteFailure(L"TriggerShutdownDialog", L"open", L"shutdown.exe", L"/i", rc);
 }
 
 static void ShowMainContextMenu(AppState* app, POINT screenPt) {
@@ -4530,6 +5184,13 @@ static void ShowSlotContextMenu(AppState* app, int side, int slotIdx, POINT scre
     AppendMenuW(hMenu, MF_STRING, IDM_SLOT_DELETE_ICON, L"Delete Slot");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, IDM_SLOT_SET_PROGRAM, L"Set Program...");
+    if (IsTrashPath(slot->primary.path)) {
+        RefreshRecycleBinState(app, false);
+        AppendMenuW(hMenu, MF_STRING | (app->recycleBinFull ? 0 : MF_GRAYED),
+                    IDM_EMPTY_TRASH, L"Empty Recycle Bin");
+    } else {
+        AppendMenuW(hMenu, MF_STRING, IDM_SLOT_SET_TRASH, L"Set as Recycle Bin (Trash)");
+    }
     AppendMenuW(hMenu, MF_STRING | (slot->primary.path.empty() ? MF_GRAYED : 0),
                 IDM_SLOT_RENAME, L"Rename...");
     AppendMenuW(hMenu, MF_STRING | (slot->primary.path.empty() ? MF_GRAYED : 0),
@@ -4541,11 +5202,11 @@ static void ShowSlotContextMenu(AppState* app, int side, int slotIdx, POINT scre
 }
 
 static void ShowWorkspaceContextMenu(AppState* app, int wsIdx, POINT screenPt) {
-    if (wsIdx < 0 || wsIdx >= 4) return;
+    if (wsIdx < 0 || wsIdx >= static_cast<int>(app->wsNames.size())) return;
     app->ctxWsIndex = wsIdx;
 
     HMENU hMenu = CreatePopupMenu();
-    std::wstring hdr = L"Workspace " + app->wsNames[wsIdx];
+    std::wstring hdr = L"Workspace " + FormatWorkspaceButtonName(app->wsNames[static_cast<size_t>(wsIdx)], wsIdx);
     AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, hdr.c_str());
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, IDM_WS_RENAME, L"Rename...");
@@ -4561,6 +5222,11 @@ static void ShowSwitchBlankContextMenu(AppState* app, POINT screenPt) {
     AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, hdr.c_str());
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, IDM_SWITCH3_SET, L"Set Program...");
+    if (IsTrashPath(app->switchPos3.path)) {
+        RefreshRecycleBinState(app, false);
+        AppendMenuW(hMenu, MF_STRING | (app->recycleBinFull ? 0 : MF_GRAYED),
+                    IDM_EMPTY_TRASH, L"Empty Recycle Bin");
+    }
     AppendMenuW(hMenu, MF_STRING | (app->switchPos3.path.empty() ? MF_GRAYED : 0), IDM_SWITCH3_RENAME, L"Rename...");
     AppendMenuW(hMenu, MF_STRING | (app->switchPos3.path.empty() ? MF_GRAYED : 0), IDM_SWITCH3_CLEAR, L"Clear");
 
@@ -4610,13 +5276,13 @@ static void RestorePanelStateSnapshot(AppState* app) {
     if (app->hwndCal) ShowWindow(app->hwndCal, SW_HIDE);
 
     if (LoadConfigFromPath(app, app->savedIniPath.c_str())) {
-        SaveConfig(app);
         if (app->hwndMain) {
             if (IsIconic(app->hwndMain)) ShowWindow(app->hwndMain, SW_RESTORE);
             RelayoutAndResizePanel(app);
         }
         SyncBBLeanConnection(app);
         RefreshTheme(app);
+        SaveConfig(app);
         TriggerActivityLed(app);
     }
 }
@@ -4656,11 +5322,9 @@ static void RestoreFrontPanelDefaults(AppState* app, bool askConfirm) {
     app->switchPos3.label.clear();
     app->switchPos3.path.clear();
 
-    static const wchar_t* defWs[4] = { L"One", L"Two", L"Three", L"Four" };
-    for (int i = 0; i < 4; ++i) {
-        app->customWsNames[i] = defWs[i];
-        app->wsNames[i] = defWs[i];
-    }
+    app->customWsNames = { L"One", L"Two", L"Three", L"Four" };
+    app->wsNames = app->customWsNames;
+    app->activeWorkspace = 0;
 
     LoadDefaultsIfEmpty(app);
     DeleteFileW(app->iniPath.c_str());
@@ -4693,6 +5357,56 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         case WM_PAINT:
             PaintSubpanel(hwnd, app);
             return 0;
+        case WM_NCHITTEST: {
+            POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            ScreenToClient(hwnd, &pt);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            RECT titleBar = { 2, 2, rc.right - 2, 2 + SUBPANEL_TITLE_H };
+            RECT closeBtn = { 4, 4, 20, SUBPANEL_TITLE_H };
+            if (PtInRect(&titleBar, pt) && !PtInRect(&closeBtn, pt)) {
+                return HTCAPTION;
+            }
+            return HTCLIENT;
+        }
+        case WM_NCLBUTTONDBLCLK:
+            if (wParam == HTCAPTION) return 0;
+            break;
+        case WM_NCRBUTTONUP: {
+            if (wParam == HTCAPTION) {
+                int side = -1, slotIdx = -1;
+                MainSlot* slotPtr = FindSlotBySubHwnd(app, hwnd, &side, &slotIdx);
+                if (!slotPtr) return 0;
+                app->subContextSide = side;
+                app->subContextSlot = slotIdx;
+                app->subContextItem = -1;
+                POINT spt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+                HMENU hMenu = CreatePopupMenu();
+                AppendMenuW(hMenu, MF_STRING, IDM_SUB_CLOSE, L"Close");
+                SetForegroundWindow(hwnd);
+                TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, spt.x, spt.y, 0, hwnd, nullptr);
+                DestroyMenu(hMenu);
+                return 0;
+            }
+            break;
+        }
+        case WM_EXITSIZEMOVE: {
+            MainSlot* slotPtr = FindSlotBySubHwnd(app, hwnd);
+            if (slotPtr) {
+                RECT wr{};
+                if (GetWindowRect(hwnd, &wr)) {
+                    if (std::abs(wr.left - slotPtr->subAnchorPos.x) > 3 ||
+                        std::abs(wr.top - slotPtr->subAnchorPos.y) > 3) {
+                        slotPtr->subDetached = true;
+                        slotPtr->subDetachedPos = { wr.left, wr.top };
+                    } else {
+                        slotPtr->subDetached = false;
+                        slotPtr->subDetachedPos = { 0, 0 };
+                    }
+                }
+            }
+            return 0;
+        }
         case WM_DROPFILES:
             DndLog(L"SubpanelWndProc WM_DROPFILES hwnd=%p", static_cast<const void*>(hwnd));
             HandleDropFiles(app, reinterpret_cast<HDROP>(wParam), hwnd);
@@ -4975,7 +5689,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     }
     if (msg == BB_WORKSPACE) {
-        if (wParam == BBWS_SWITCHTODESK && lParam >= 0 && lParam < 4) {
+        if (wParam == BBWS_SWITCHTODESK && lParam >= 0 && lParam < static_cast<LPARAM>(app->wsNames.size())) {
             app->activeWorkspace = static_cast<int>(lParam);
             InvalidateRect(hwnd, &app->switchRect, FALSE);
         }
@@ -5189,16 +5903,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             HandleDropFiles(app, reinterpret_cast<HDROP>(wParam), nullptr);
             return 0;
 
-        case WM_APP_DROP_PATHS: {
-            auto* pending = reinterpret_cast<PendingDrop*>(lParam);
-            if (pending) {
-                DndLog(L"MainWndProc WM_APP_DROP_PATHS count=%u", static_cast<unsigned>(pending->paths.size()));
-                HandleDroppedPaths(app, pending->paths, pending->dropPt, pending->sourceSubHwnd);
-                delete pending;
-            }
-            return 0;
-        }
-
         case WM_APP_RESTORE_PANEL:
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
             if (wParam == 1) {
@@ -5327,6 +6031,22 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     }
                     break;
                 }
+                case IDM_SLOT_SET_TRASH: {
+                    AddProgramToSlot(app, app->ctxSlotSide, app->ctxSlotIndex,
+                                     L"explorer.exe shell:RecycleBinFolder", false, false);
+                    RefreshRecycleBinState(app, true);
+                    break;
+                }
+                case IDM_EMPTY_TRASH: {
+                    HRESULT hr = SHEmptyRecycleBinW(hwnd, nullptr, 0);
+                    if (FAILED(hr)) {
+                        DndLog(L"SHEmptyRecycleBinW failed hr=0x%08X err=%u",
+                               static_cast<unsigned>(hr), static_cast<unsigned>(GetLastError()));
+                    }
+                    TriggerActivityLed(app);
+                    RefreshRecycleBinState(app, true);
+                    break;
+                }
                 case IDM_SLOT_RENAME: {
                     MainSlot* slot = GetSlotPtr(app, app->ctxSlotSide, app->ctxSlotIndex);
                     if (slot && !slot->primary.path.empty()) {
@@ -5361,17 +6081,24 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     break;
                 }
                 case IDM_WS_RENAME: {
-                    if (app->ctxWsIndex >= 0 && app->ctxWsIndex < 4) {
-                        std::wstring name = app->wsNames[app->ctxWsIndex];
+                    if (app->ctxWsIndex >= 0 && app->ctxWsIndex < static_cast<int>(app->wsNames.size())) {
+                        std::wstring name = app->wsNames[static_cast<size_t>(app->ctxWsIndex)];
                         if (PromptRenameDialog(app, L"Rename Workspace", name)) {
-                            app->wsNames[app->ctxWsIndex] = name;
+                            app->wsNames[static_cast<size_t>(app->ctxWsIndex)] = name;
                             if (app->hBB && IsWindow(app->hBB)) {
                                 WriteBBLeanWorkspaceNamesToRc(app);
                             } else {
-                                app->customWsNames[app->ctxWsIndex] = name;
-                                SaveConfig(app);
+                                if (app->ctxWsIndex >= static_cast<int>(app->customWsNames.size())) {
+                                    int oldSz = static_cast<int>(app->customWsNames.size());
+                                    app->customWsNames.resize(static_cast<size_t>(app->ctxWsIndex + 1));
+                                    for (int i = oldSz; i < app->ctxWsIndex; ++i) {
+                                        app->customWsNames[static_cast<size_t>(i)] = FormatWorkspaceButtonName(L"", i);
+                                    }
+                                }
+                                app->customWsNames[static_cast<size_t>(app->ctxWsIndex)] = name;
                             }
-                            InvalidateRect(hwnd, &app->switchRect, FALSE);
+                            RelayoutAndResizePanel(app);
+                            SaveConfig(app);
                         }
                     }
                     break;
@@ -5421,6 +6148,19 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 InvalidateRect(hwnd, &app->activityRect, FALSE);
             } else if (wParam == TIMER_BB_CHECK) {
                 SyncBBLeanConnection(app);
+            } else if (wParam == TIMER_RECYCLE_BIN) {
+                RefreshRecycleBinState(app, false);
+            } else if (wParam == TIMER_WS_LAUNCH) {
+                KillTimer(hwnd, TIMER_WS_LAUNCH);
+                std::vector<std::wstring> toLaunch = std::move(app->pendingWsLaunchPaths);
+                app->pendingWsLaunchPaths.clear();
+                for (const auto& p : toLaunch) {
+                    if (p.empty()) continue;
+                    LaunchItem item{};
+                    item.path = p;
+                    item.label = DeriveLabelForItem(p);
+                    LaunchTarget(app, item);
+                }
             }
             return 0;
 
@@ -5429,7 +6169,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (cds && (cds->dwData == BB_BROADCAST || cds->dwData == 0) && cds->lpData && cds->cbData > 0) {
                 std::string msgStr(static_cast<const char*>(cds->lpData), cds->cbData);
                 std::string low = ToLowerA(msgStr);
-                for (int i = 0; i < 4; ++i) {
+                int wsCount = static_cast<int>(app->wsNames.size());
+                for (int i = 0; i < wsCount; ++i) {
                     char target1[32]{}, target2[32]{};
                     std::snprintf(target1, sizeof(target1), "workspace%d", i + 1);
                     std::snprintf(target2, sizeof(target2), "switchtoworkspace_%d", i + 1);
@@ -5446,6 +6187,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case WM_DESTROY: {
             KillTimer(hwnd, TIMER_CLOCK);
             KillTimer(hwnd, TIMER_BB_CHECK);
+            KillTimer(hwnd, TIMER_RECYCLE_BIN);
+            KillTimer(hwnd, TIMER_WS_LAUNCH);
             if (app->bbRegistered && app->hBB && IsWindow(app->hBB)) {
                 RegisterBBMessages(app, false);
             }
@@ -5517,6 +6260,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     std::string cmd = lpCmdLine ? ToLowerA(lpCmdLine) : std::string();
     bool cliRestore = (cmd.find("--restore") != std::string::npos || cmd.find("/restore") != std::string::npos);
     bool cliReset = (cmd.find("--reset") != std::string::npos || cmd.find("/reset") != std::string::npos);
+    bool cliDebug = (cmd.find("--debug") != std::string::npos || cmd.find("/debug") != std::string::npos);
 
     HWND existing = FindWindowW(L"bbFrontPanelClass", nullptr);
     if (existing && IsWindow(existing)) {
@@ -5552,9 +6296,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     size_t slash = fullExe.find_last_of(L"\\/");
     app.exeDir = (slash == std::wstring::npos) ? L"." : fullExe.substr(0, slash);
     app.iniPath = ResolveIniPath(app.exeDir);
-    InitDndLogPath(app.iniPath);
-    DndLog(L"Startup exe=%s OleInitialize hr=0x%08X icc=%d",
-           modPath, static_cast<unsigned>(comGdiGuard.oleHr), iccOk ? 1 : 0);
     if (app.iniPath.size() >= 4 && _wcsicmp(app.iniPath.c_str() + app.iniPath.size() - 4, L".ini") == 0) {
         app.savedIniPath = app.iniPath.substr(0, app.iniPath.size() - 4) + L".saved.ini";
     } else {
@@ -5564,15 +6305,29 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     if (cliReset) {
         DeleteFileW(app.iniPath.c_str());
     }
+    bool iniDebugLog = (GetPrivateProfileIntW(L"Window", L"DebugLog", 0, app.iniPath.c_str()) != 0);
+    InitDndLogPath(app.iniPath, cliDebug || iniDebugLog);
+    DndLog(L"Startup exe=%s cliDebug=%d iniDebug=%d OleInitialize hr=0x%08X icc=%d",
+           modPath, cliDebug ? 1 : 0, iniDebugLog ? 1 : 0,
+           static_cast<unsigned>(comGdiGuard.oleHr), iccOk ? 1 : 0);
+
     LoadConfig(&app);
     ComputeLayout(&app);
+
+    HICON hAppIconBig = static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    HICON hAppIconSm = static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
 
     WNDCLASSEXW wcMain{};
     wcMain.cbSize = sizeof(wcMain);
     wcMain.lpfnWndProc = MainWndProc;
     wcMain.hInstance = hInst;
     wcMain.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wcMain.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wcMain.hIcon = hAppIconBig ? hAppIconBig : LoadIconW(nullptr, IDI_APPLICATION);
+    wcMain.hIconSm = hAppIconSm ? hAppIconSm : wcMain.hIcon;
     wcMain.lpszClassName = L"bbFrontPanelClass";
     if (!RegisterClassExW(&wcMain)) return 1;
 
@@ -5621,7 +6376,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
 
     // Borderless normal window with WS_EX_APPWINDOW so bbLeanBar displays "bbFrontPanel" cleanly
     HWND hwndMain = CreateWindowExW(
-        WS_EX_APPWINDOW,
+        WS_EX_APPWINDOW | WS_EX_ACCEPTFILES,
         L"bbFrontPanelClass",
         L"bbFrontPanel",
         WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
@@ -5660,13 +6415,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
         hwndMain, nullptr, hInst, &app
     );
 
-    EnablePanelDropTarget(&app, hwndMain, false);
+    EnablePanelDropTarget(hwndMain);
 
     SyncBBLeanConnection(&app);
     RefreshTheme(&app);
+    RefreshRecycleBinState(&app, false);
 
     SetTimer(hwndMain, TIMER_CLOCK, 1000, nullptr);
     SetTimer(hwndMain, TIMER_BB_CHECK, 1500, nullptr);
+    SetTimer(hwndMain, TIMER_RECYCLE_BIN, 3000, nullptr);
 
     ShowWindow(hwndMain, nCmdShow);
     UpdateWindow(hwndMain);
