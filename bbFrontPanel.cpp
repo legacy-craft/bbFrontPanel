@@ -147,7 +147,7 @@ static constexpr int SLOT_WIDTH         = 42;
 static constexpr int SLOT_GAP           = 2;
 static constexpr int MAX_SLOTS_PER_SIDE = 12;
 static constexpr int MAX_WORKSPACES     = 16;
-static constexpr int SUBPANEL_WIDTH     = 204;
+static constexpr int SUBPANEL_WIDTH     = 164;
 static constexpr int SUBPANEL_TITLE_H   = 20;
 static constexpr int SUBPANEL_INSTALL_H = 34;
 static constexpr int SUBPANEL_ITEM_H    = 38;
@@ -4160,6 +4160,28 @@ static void PaintMainPanel(HWND hwnd, AppState* app) {
 // ---------------------------------------------------------------------------
 // Independent Persistent Subpanel Popup Windows (CDE 1.2)
 // ---------------------------------------------------------------------------
+static int ComputeSubpanelHeight(int itemCount) {
+    int topAfterTitle = 1 + SUBPANEL_TITLE_H + 1; // 1px outer border + full-width title bar + 1px divider
+    return topAfterTitle + 4 + SUBPANEL_INSTALL_H + 5 + itemCount * (SUBPANEL_ITEM_H + 4) + 2;
+}
+
+static RECT GetSubpanelTitleRect(int w) {
+    return { 1, 1, w - 1, 1 + SUBPANEL_TITLE_H };
+}
+
+static RECT GetSubpanelCloseRect() {
+    return { 4, 3, 20, 1 + SUBPANEL_TITLE_H - 2 };
+}
+
+static RECT GetSubpanelInstallRect(int w) {
+    int instTop = 1 + SUBPANEL_TITLE_H + 5;
+    return { 5, instTop, w - 5, instTop + SUBPANEL_INSTALL_H };
+}
+
+static int GetSubpanelItemsTop() {
+    return 1 + SUBPANEL_TITLE_H + 5 + SUBPANEL_INSTALL_H + 5;
+}
+
 static POINT ComputeSubpanelAnchorPos(AppState* app, const MainSlot& slot, int subH) {
     POINT pt{ slot.arrowRect.left, slot.arrowRect.top };
     ClientToScreen(app->hwndMain, &pt);
@@ -4202,7 +4224,7 @@ static void OpenOrUpdateSubpanel(AppState* app, int side, int slotIdx) {
     slot.subHoverItem = -2;
 
     int itemCount = static_cast<int>(slot.subItems.size());
-    int subH = SUBPANEL_TITLE_H + 6 + SUBPANEL_INSTALL_H + 6 + itemCount * (SUBPANEL_ITEM_H + 4) + 6;
+    int subH = ComputeSubpanelHeight(itemCount);
 
     slot.subAnchorPos = ComputeSubpanelAnchorPos(app, slot, subH);
 
@@ -4252,8 +4274,7 @@ static void RepositionOpenSubpanels(AppState* app) {
     auto syncSlot = [&](int side, size_t i, MainSlot& s) {
         if (!IsSubpanelOpen(s)) return;
         if (s.subDetached) {
-            int itemCount = static_cast<int>(s.subItems.size());
-            int subH = SUBPANEL_TITLE_H + 6 + SUBPANEL_INSTALL_H + 6 + itemCount * (SUBPANEL_ITEM_H + 4) + 6;
+            int subH = ComputeSubpanelHeight(static_cast<int>(s.subItems.size()));
             s.subAnchorPos = ComputeSubpanelAnchorPos(app, s, subH);
         } else {
             OpenOrUpdateSubpanel(app, side, static_cast<int>(i));
@@ -4286,10 +4307,18 @@ static void PaintSubpanel(HWND hwnd, AppState* app) {
     const MainSlot* slotPtr = FindSlotBySubHwnd(app, hwnd);
     int hoverItem = slotPtr ? slotPtr->subHoverItem : -2;
 
-    RECT titleBar = { 2, 2, w - 2, 2 + SUBPANEL_TITLE_H };
-    DrawStyledSurface(hdc, titleBar, th.menuTitle, th.borderColor, false, true, th.is070);
+    RECT titleBar = GetSubpanelTitleRect(w);
+    DrawStyledSurface(hdc, titleBar, th.menuTitle, th.borderColor, false, false, th.is070);
+    {
+        HPEN sepPen = CreatePen(PS_SOLID, 1, th.borderColor);
+        HGDIOBJ oldPen = SelectObject(hdc, sepPen);
+        MoveToEx(hdc, 1, titleBar.bottom, nullptr);
+        LineTo(hdc, w - 1, titleBar.bottom);
+        SelectObject(hdc, oldPen);
+        DeleteObject(sepPen);
+    }
 
-    RECT closeBtn = { 4, 4, 20, SUBPANEL_TITLE_H };
+    RECT closeBtn = GetSubpanelCloseRect();
     bool closeHover = (hoverItem == -3);
     SurfaceStyle closeSt = th.usingBBLean
         ? (closeHover ? th.menuHilite : (th.button.parentRelative ? th.menuTitle : th.button))
@@ -4303,13 +4332,12 @@ static void PaintSubpanel(HWND hwnd, AppState* app) {
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, th.menuTitleText);
     SelectObject(hdc, app->hFontBold);
-    RECT titleTextRc = { closeBtn.right + 4, titleBar.top, titleBar.right - 6, titleBar.bottom };
+    RECT titleTextRc = { closeBtn.right + 4, titleBar.top, titleBar.right - 4, titleBar.bottom };
     const wchar_t* titleStr = (slotPtr && !slotPtr->primary.label.empty()) ? slotPtr->primary.label.c_str() : L"Subpanel";
     DrawTextW(hdc, titleStr, -1, &titleTextRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // Top cell: "Install Icon" drop zone
-    int instTop = titleBar.bottom + 4;
-    RECT instRc = { 6, instTop, w - 6, instTop + SUBPANEL_INSTALL_H };
+    RECT instRc = GetSubpanelInstallRect(w);
     bool instHover = (hoverItem == -1);
     SurfaceStyle instSt = th.usingBBLean ? (instHover ? th.menuHilite : th.menuFrame) : th.well;
     if (th.usingBBLean && !instHover) {
@@ -4325,20 +4353,20 @@ static void PaintSubpanel(HWND hwnd, AppState* app) {
                       false, MixColor(th.menuFrame.color, th.menuFrame.colorTo, 0.5));
     }
 
-    RECT tgtIcon = { instRc.left + 8, instRc.top + 6, instRc.left + 32, instRc.bottom - 6 };
+    RECT tgtIcon = { instRc.left + 7, instRc.top + 6, instRc.left + 29, instRc.bottom - 6 };
     DrawStyledSurface(hdc, tgtIcon, th.usingBBLean ? th.menuTitle : th.panel, th.borderColor, true, true, th.is070);
 
     SetTextColor(hdc, (th.usingBBLean && instHover) ? th.menuHiliteText : th.menuFrameText);
     SelectObject(hdc, app->hFontBold);
-    RECT instText = { tgtIcon.right + 8, instRc.top, instRc.right - 6, instRc.bottom };
-    DrawTextW(hdc, L"Install Icon", -1, &instText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT instText = { tgtIcon.right + 8, instRc.top, instRc.right - 5, instRc.bottom };
+    DrawTextW(hdc, L"Install Icon", -1, &instText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     if (slotPtr) {
         const auto& items = slotPtr->subItems;
-        int y = instRc.bottom + 6;
+        int y = GetSubpanelItemsTop();
         SelectObject(hdc, app->hFontMain);
         for (size_t i = 0; i < items.size(); ++i) {
-            RECT itemRc = { 6, y, w - 6, y + SUBPANEL_ITEM_H };
+            RECT itemRc = { 5, y, w - 5, y + SUBPANEL_ITEM_H };
             bool hover = (hoverItem == static_cast<int>(i));
             SurfaceStyle itemSt{};
             if (th.usingBBLean) {
@@ -4361,7 +4389,7 @@ static void PaintSubpanel(HWND hwnd, AppState* app) {
                            items[i].hIcon32, 32, 32, 0, nullptr, DI_NORMAL);
             }
 
-            RECT lblRc = { itemRc.left + 44, itemRc.top + 2, itemRc.right - 6, itemRc.bottom - 2 };
+            RECT lblRc = { itemRc.left + 42, itemRc.top + 2, itemRc.right - 5, itemRc.bottom - 2 };
             SetTextColor(hdc, (th.usingBBLean && hover) ? th.menuHiliteText : th.menuFrameText);
             DrawTextW(hdc, items[i].label.c_str(), -1, &lblRc,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -4862,11 +4890,17 @@ static void ExecuteSlotDropAction(AppState* app, const LaunchItem& target, const
 static void HandleDroppedPaths(AppState* app, const std::vector<std::wstring>& paths, POINT dropPt, HWND sourceSubHwnd) {
     if (!app || paths.empty()) return;
 
-    // CDE rule 1: Dropping onto an open subpanel adds items to that subpanel
+    // Dropping onto an open subpanel adds items ONLY inside its "Install Icon" box
     if (sourceSubHwnd != nullptr) {
         int targetSide = -1;
         int targetSlot = -1;
         if (FindSlotBySubHwnd(app, sourceSubHwnd, &targetSide, &targetSlot) && targetSide >= 0 && targetSlot >= 0) {
+            RECT rc{};
+            GetClientRect(sourceSubHwnd, &rc);
+            RECT instRc = GetSubpanelInstallRect(rc.right - rc.left);
+            if (!PtInRect(&instRc, dropPt)) {
+                return;
+            }
             for (const auto& p : paths) {
                 if (!p.empty()) {
                     AddProgramToSlot(app, targetSide, targetSlot, p, true, false);
@@ -5362,8 +5396,8 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             ScreenToClient(hwnd, &pt);
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            RECT titleBar = { 2, 2, rc.right - 2, 2 + SUBPANEL_TITLE_H };
-            RECT closeBtn = { 4, 4, 20, SUBPANEL_TITLE_H };
+            RECT titleBar = GetSubpanelTitleRect(rc.right - rc.left);
+            RECT closeBtn = GetSubpanelCloseRect();
             if (PtInRect(&titleBar, pt) && !PtInRect(&closeBtn, pt)) {
                 return HTCAPTION;
             }
@@ -5416,9 +5450,9 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             int nextHover = -2;
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            RECT closeBtn = { 4, 4, 20, SUBPANEL_TITLE_H };
-            int instTop = 2 + SUBPANEL_TITLE_H + 4;
-            RECT instRc = { 6, instTop, rc.right - 6, instTop + SUBPANEL_INSTALL_H };
+            int w = rc.right - rc.left;
+            RECT closeBtn = GetSubpanelCloseRect();
+            RECT instRc = GetSubpanelInstallRect(w);
 
             MainSlot* slotPtr = FindSlotBySubHwnd(app, hwnd);
             if (PtInRect(&closeBtn, pt)) {
@@ -5426,10 +5460,10 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             } else if (PtInRect(&instRc, pt)) {
                 nextHover = -1;
             } else if (slotPtr) {
-                int y = instRc.bottom + 6;
+                int y = GetSubpanelItemsTop();
                 int cnt = static_cast<int>(slotPtr->subItems.size());
                 for (int i = 0; i < cnt; ++i) {
-                    RECT ir = { 6, y, rc.right - 6, y + SUBPANEL_ITEM_H };
+                    RECT ir = { 5, y, w - 5, y + SUBPANEL_ITEM_H };
                     if (PtInRect(&ir, pt)) { nextHover = i; break; }
                     y += SUBPANEL_ITEM_H + 4;
                 }
@@ -5457,13 +5491,13 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            RECT closeBtn = { 4, 4, 20, SUBPANEL_TITLE_H };
+            int w = rc.right - rc.left;
+            RECT closeBtn = GetSubpanelCloseRect();
             if (PtInRect(&closeBtn, pt)) {
                 CloseSlotSubpanel(app, slotPtr);
                 return 0;
             }
-            int instTop = 2 + SUBPANEL_TITLE_H + 4;
-            RECT instRc = { 6, instTop, rc.right - 6, instTop + SUBPANEL_INSTALL_H };
+            RECT instRc = GetSubpanelInstallRect(w);
             if (PtInRect(&instRc, pt)) {
                 std::wstring chosen;
                 if (BrowseForProgram(hwnd, chosen)) {
@@ -5471,10 +5505,10 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 }
                 return 0;
             }
-            int y = instRc.bottom + 6;
+            int y = GetSubpanelItemsTop();
             auto& items = slotPtr->subItems;
             for (size_t i = 0; i < items.size(); ++i) {
-                RECT ir = { 6, y, rc.right - 6, y + SUBPANEL_ITEM_H };
+                RECT ir = { 5, y, w - 5, y + SUBPANEL_ITEM_H };
                 if (PtInRect(&ir, pt)) {
                     // Persistent CDE 1.2 subpanel: stays open until explicitly closed
                     LaunchTarget(app, items[i]);
@@ -5491,7 +5525,8 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            RECT titleBar = { 2, 2, rc.right - 2, 2 + SUBPANEL_TITLE_H };
+            int w = rc.right - rc.left;
+            RECT titleBar = GetSubpanelTitleRect(w);
             if (PtInRect(&titleBar, pt)) {
                 app->subContextSide = side;
                 app->subContextSlot = slotIdx;
@@ -5505,10 +5540,10 @@ static LRESULT CALLBACK SubpanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 DestroyMenu(hMenu);
                 return 0;
             }
-            int y = 2 + SUBPANEL_TITLE_H + 4 + SUBPANEL_INSTALL_H + 6;
+            int y = GetSubpanelItemsTop();
             auto& items = slotPtr->subItems;
             for (size_t i = 0; i < items.size(); ++i) {
-                RECT ir = { 6, y, rc.right - 6, y + SUBPANEL_ITEM_H };
+                RECT ir = { 5, y, w - 5, y + SUBPANEL_ITEM_H };
                 if (PtInRect(&ir, pt)) {
                     app->subContextSide = side;
                     app->subContextSlot = slotIdx;
