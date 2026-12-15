@@ -3784,12 +3784,17 @@ static void DrawTopTabCell(HDC hdc, const RECT& rc, const ThemePalette& th,
     }
 }
 
+static Gdiplus::Color ToGdiplusColor(COLORREF c, BYTE alpha = 255) {
+    return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
+}
+
 static void DrawClockWidget(HDC hdc, AppState* app) {
     const ThemePalette& th = app->theme;
     const RECT& rc = app->clockRect;
+    bool pressed = (app->pressedTarget.zone == HitZone::ClockWidget);
 
     if (th.usingBBLean && !th.clockSurf.parentRelative) {
-        DrawStyledSurface(hdc, rc, th.clockSurf, th.borderColor, false, !th.clockSurf.flat, th.is070);
+        DrawStyledSurface(hdc, rc, th.clockSurf, th.borderColor, pressed, !th.clockSurf.flat, th.is070);
     }
 
     SYSTEMTIME st{};
@@ -3797,71 +3802,74 @@ static void DrawClockWidget(HDC hdc, AppState* app) {
 
     int w = rc.right - rc.left;
     int h = rc.bottom - rc.top;
-    int cx = (rc.left + rc.right) / 2;
-    int cy = (rc.top + rc.bottom) / 2;
-    int r = std::max(12, std::min(w, h) / 2 - 2);
+    Gdiplus::REAL cx = static_cast<Gdiplus::REAL>(rc.left + rc.right) * 0.5f + (pressed ? 0.5f : 0.0f);
+    Gdiplus::REAL cy = static_cast<Gdiplus::REAL>(rc.top + rc.bottom) * 0.5f + (pressed ? 0.5f : 0.0f);
+    Gdiplus::REAL r = static_cast<Gdiplus::REAL>(std::max(12, std::min(w, h) / 2 - 2));
 
-    HBRUSH dialBr = CreateSolidBrush(th.clockFaceBg);
-    HPEN dialOuter = CreatePen(PS_SOLID, 1, MixColor(th.clockFaceBg, RGB(0, 0, 0), 0.42));
-    HGDIOBJ oldBr = SelectObject(hdc, dialBr);
-    HGDIOBJ oldPen = SelectObject(hdc, dialOuter);
-    Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
-    SelectObject(hdc, oldBr);
-    SelectObject(hdc, oldPen);
-    DeleteObject(dialBr);
-    DeleteObject(dialOuter);
+    Gdiplus::Graphics g(hdc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-    HPEN tickPen = CreatePen(PS_SOLID, 1, MixColor(th.clockHands, th.clockFaceBg, 0.25));
-    oldPen = SelectObject(hdc, tickPen);
+    // Subtle 3D dial rim + smooth dial face
+    COLORREF rimDark = MixColor(th.clockFaceBg, RGB(0, 0, 0), 0.45);
+    COLORREF rimLight = MixColor(th.clockFaceBg, RGB(255, 255, 255), 0.40);
+    Gdiplus::SolidBrush dialBr(ToGdiplusColor(th.clockFaceBg));
+    g.FillEllipse(&dialBr, cx - r, cy - r, r * 2.0f, r * 2.0f);
+
+    Gdiplus::Pen rimLightPen(ToGdiplusColor(rimLight), 1.0f);
+    g.DrawArc(&rimLightPen, cx - r + 0.8f, cy - r + 0.8f, (r - 0.8f) * 2.0f, (r - 0.8f) * 2.0f, 135.0f, 180.0f);
+
+    Gdiplus::Pen rimPen(ToGdiplusColor(rimDark), 1.2f);
+    g.DrawEllipse(&rimPen, cx - r, cy - r, r * 2.0f, r * 2.0f);
+
+    // Hour tick marks
+    COLORREF minorTickCol = MixColor(th.clockHands, th.clockFaceBg, 0.35);
+    Gdiplus::Pen majorTickPen(ToGdiplusColor(th.clockHands), 1.4f);
+    Gdiplus::Pen minorTickPen(ToGdiplusColor(minorTickCol), 1.0f);
     for (int i = 0; i < 12; ++i) {
-        double ang = (i * 30.0 - 90.0) * 3.1415926535 / 180.0;
-        int tickLen = ((i % 3) == 0) ? 4 : 2;
-        int x1 = cx + static_cast<int>(std::lround((r - tickLen) * std::cos(ang)));
-        int y1 = cy + static_cast<int>(std::lround((r - tickLen) * std::sin(ang)));
-        int x2 = cx + static_cast<int>(std::lround((r - 1) * std::cos(ang)));
-        int y2 = cy + static_cast<int>(std::lround((r - 1) * std::sin(ang)));
-        MoveToEx(hdc, x1, y1, nullptr);
-        LineTo(hdc, x2, y2);
+        double ang = (i * 30.0 - 90.0) * 3.14159265358979323846 / 180.0;
+        bool isMajor = ((i % 3) == 0);
+        Gdiplus::REAL innerR = r - (isMajor ? 4.2f : 2.6f);
+        Gdiplus::REAL outerR = r - 1.3f;
+        Gdiplus::REAL x1 = cx + innerR * static_cast<Gdiplus::REAL>(std::cos(ang));
+        Gdiplus::REAL y1 = cy + innerR * static_cast<Gdiplus::REAL>(std::sin(ang));
+        Gdiplus::REAL x2 = cx + outerR * static_cast<Gdiplus::REAL>(std::cos(ang));
+        Gdiplus::REAL y2 = cy + outerR * static_cast<Gdiplus::REAL>(std::sin(ang));
+        g.DrawLine(isMajor ? &majorTickPen : &minorTickPen, x1, y1, x2, y2);
     }
-    SelectObject(hdc, oldPen);
-    DeleteObject(tickPen);
 
-    double hAng = (((st.wHour % 12) + st.wMinute / 60.0) * 30.0 - 90.0) * 3.1415926535 / 180.0;
-    HPEN hPen = CreatePen(PS_SOLID, 2, th.clockHands);
-    oldPen = SelectObject(hdc, hPen);
-    MoveToEx(hdc, cx, cy, nullptr);
-    LineTo(hdc, cx + static_cast<int>(std::lround((r * 0.54) * std::cos(hAng))),
-                cy + static_cast<int>(std::lround((r * 0.54) * std::sin(hAng))));
-    SelectObject(hdc, oldPen);
-    DeleteObject(hPen);
+    // Hour hand
+    double hAng = (((st.wHour % 12) + st.wMinute / 60.0) * 30.0 - 90.0) * 3.14159265358979323846 / 180.0;
+    Gdiplus::Pen hPen(ToGdiplusColor(th.clockHands), 2.2f);
+    hPen.SetStartCap(Gdiplus::LineCapRound);
+    hPen.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawLine(&hPen, cx, cy,
+               cx + (r * 0.54f) * static_cast<Gdiplus::REAL>(std::cos(hAng)),
+               cy + (r * 0.54f) * static_cast<Gdiplus::REAL>(std::sin(hAng)));
 
-    double mAng = ((st.wMinute + st.wSecond / 60.0) * 6.0 - 90.0) * 3.1415926535 / 180.0;
-    HPEN mPen = CreatePen(PS_SOLID, 2, th.clockHands);
-    oldPen = SelectObject(hdc, mPen);
-    MoveToEx(hdc, cx, cy, nullptr);
-    LineTo(hdc, cx + static_cast<int>(std::lround((r * 0.78) * std::cos(mAng))),
-                cy + static_cast<int>(std::lround((r * 0.78) * std::sin(mAng))));
-    SelectObject(hdc, oldPen);
-    DeleteObject(mPen);
+    // Minute hand
+    double mAng = ((st.wMinute + st.wSecond / 60.0) * 6.0 - 90.0) * 3.14159265358979323846 / 180.0;
+    Gdiplus::Pen mPen(ToGdiplusColor(th.clockHands), 1.6f);
+    mPen.SetStartCap(Gdiplus::LineCapRound);
+    mPen.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawLine(&mPen, cx, cy,
+               cx + (r * 0.78f) * static_cast<Gdiplus::REAL>(std::cos(mAng)),
+               cy + (r * 0.78f) * static_cast<Gdiplus::REAL>(std::sin(mAng)));
 
-    double sAng = (st.wSecond * 6.0 - 90.0) * 3.1415926535 / 180.0;
-    HPEN sPen = CreatePen(PS_SOLID, 1, RGB(212, 68, 68));
-    oldPen = SelectObject(hdc, sPen);
-    MoveToEx(hdc, cx, cy, nullptr);
-    LineTo(hdc, cx + static_cast<int>(std::lround((r * 0.84) * std::cos(sAng))),
-                cy + static_cast<int>(std::lround((r * 0.84) * std::sin(sAng))));
-    SelectObject(hdc, oldPen);
-    DeleteObject(sPen);
+    // Second hand
+    double sAng = (st.wSecond * 6.0 - 90.0) * 3.14159265358979323846 / 180.0;
+    Gdiplus::Pen sPen(Gdiplus::Color(255, 212, 68, 68), 1.1f);
+    sPen.SetStartCap(Gdiplus::LineCapRound);
+    sPen.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawLine(&sPen,
+               cx - (r * 0.18f) * static_cast<Gdiplus::REAL>(std::cos(sAng)),
+               cy - (r * 0.18f) * static_cast<Gdiplus::REAL>(std::sin(sAng)),
+               cx + (r * 0.84f) * static_cast<Gdiplus::REAL>(std::cos(sAng)),
+               cy + (r * 0.84f) * static_cast<Gdiplus::REAL>(std::sin(sAng)));
 
-    HBRUSH hubBr = CreateSolidBrush(th.clockHands);
-    HPEN hubPen = CreatePen(PS_SOLID, 1, th.clockHands);
-    oldBr = SelectObject(hdc, hubBr);
-    oldPen = SelectObject(hdc, hubPen);
-    Ellipse(hdc, cx - 2, cy - 2, cx + 2, cy + 2);
-    SelectObject(hdc, oldBr);
-    SelectObject(hdc, oldPen);
-    DeleteObject(hubBr);
-    DeleteObject(hubPen);
+    // Center hub
+    Gdiplus::SolidBrush hubBr(ToGdiplusColor(th.clockHands));
+    g.FillEllipse(&hubBr, cx - 2.0f, cy - 2.0f, 4.0f, 4.0f);
 }
 
 static void DrawCalendarWidget(HDC hdc, AppState* app) {
@@ -5889,6 +5897,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 CloseAllSubpanels(app);
                 ShowWindow(app->hwndCal, SW_HIDE);
                 ShowWindow(hwnd, SW_MINIMIZE);
+            } else if (clicked.zone == HitZone::ClockWidget) {
+                TriggerActivityLed(app);
+                HINSTANCE rc = ShellExecuteW(hwnd, L"open", L"control.exe", L"timedate.cpl", nullptr, SW_SHOWNORMAL);
+                LogShellExecuteFailure(L"ClockWidget:TimeDate", L"open", L"control.exe", L"timedate.cpl", rc);
             } else if (clicked.zone == HitZone::CalendarWidget) {
                 ToggleCalendarPopup(app);
             } else if (clicked.zone == HitZone::LockBtn) {
