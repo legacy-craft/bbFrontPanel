@@ -8,7 +8,7 @@ Written in **C++17** using **pure Win32 APIs** (`windows.h`, `shellapi.h`, `psap
 
 ## Screenshots
 
-![bbFrontPanel - Classic CDE Mode](a.png)
+![bbFrontPanel - Standalone Windows Mode](a.png)
 
 ![bbFrontPanel - bbLean Integration](b.png)
 
