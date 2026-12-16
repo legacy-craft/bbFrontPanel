@@ -89,13 +89,7 @@ static constexpr WPARAM BBWS_ISSTICKY      = 16;
 // Context menu command IDs
 enum {
     IDM_RELOAD_THEME = 1001,
-    IDM_ADD_ICON_LEFT,
-    IDM_DEL_ICON_LEFT,
-    IDM_ADD_ICON_RIGHT,
-    IDM_DEL_ICON_RIGHT,
-    IDM_TOGGLE_CDE_THEME,
     IDM_TOGGLE_BB_STICKY,
-    IDM_SHOW_WINDOW_SYSMENU,
     IDM_MINIMIZE_PANEL,
     IDM_RESET_POS,
     IDM_SAVE_STATE,
@@ -140,9 +134,10 @@ enum {
 };
 static constexpr UINT WM_APP_RESTORE_PANEL = WM_APP + 42;
 
-// Layout geometry (Compact 32x32 CDE Front Panel proportions)
+// Layout geometry (Compact 32x32 Front Panel proportions)
 static constexpr int PANEL_HEIGHT       = 64;
-static constexpr int HANDLE_WIDTH       = 14;
+static constexpr int HANDLE_WIDTH       = 18;
+static constexpr int HANDLE_BTN_SIZE    = 12;
 static constexpr int SLOT_WIDTH         = 42;
 static constexpr int SLOT_GAP           = 2;
 static constexpr int MAX_SLOTS_PER_SIDE = 12;
@@ -308,7 +303,6 @@ struct AppState {
     bool anchorBottomCenter = true;
     int panelWidth = 675;
     int activeWorkspace = 0;
-    bool useCdeColors = true;
     bool debugLog = false;
     std::vector<std::wstring> wsNames = { L"One", L"Two", L"Three", L"Four" };
     std::vector<std::wstring> customWsNames = { L"One", L"Two", L"Three", L"Four" };
@@ -842,92 +836,32 @@ static SurfaceStyle MakeSolidSurf(COLORREF c, bool sunken, bool flat) {
     return s;
 }
 
-static void InitPermanentCdeGrey(ThemePalette& t) {
-    t.panel = MakeSolidSurf(RGB(174, 178, 195), false, false);
-    t.well = MakeSolidSurf(RGB(154, 158, 176), true, false);
-    t.button = MakeSolidSurf(RGB(174, 178, 195), false, false);
-    t.buttonPressed = MakeSolidSurf(RGB(148, 152, 170), true, false);
-    t.menuFrame = t.panel;
-    t.menuTitle = t.well;
-    t.menuHilite = t.buttonPressed;
-    t.clockSurf = t.panel;
-    t.clockSurf.parentRelative = true;
-
-    t.panelText = RGB(18, 20, 26);
-    t.buttonPicColor = RGB(166, 170, 188);
-    t.trayText = RGB(18, 20, 26);
-    t.borderColor = RGB(93, 96, 105);
-    t.calPageBg = RGB(240, 242, 246);
-    t.calPageText = RGB(20, 22, 30);
-    t.clockFaceBg = RGB(188, 192, 206);
-    t.clockHands = RGB(24, 26, 32);
-    t.ledOn = RGB(236, 212, 54);
-    t.ledOff = RGB(126, 132, 128);
-    t.menuTitleText = RGB(18, 20, 26);
-    t.menuFrameText = RGB(18, 20, 26);
-    t.menuHiliteText = RGB(18, 20, 26);
-    t.is070 = false;
-}
-
 static COLORREF AutoContrastText(COLORREF bg) {
     return (ColorLuminance(bg) > 136) ? RGB(16, 18, 24) : RGB(246, 248, 252);
-}
-
-static ThemePalette BuildCdeClassicTheme() {
-    ThemePalette t{};
-    t.usingBBLean = false;
-    InitPermanentCdeGrey(t);
-
-    t.fontName = L"Segoe UI";
-
-    // Authentic Solaris CDE monochrome neutral grey icon tray per Oracle guide
-    COLORREF cdeGreyTray = RGB(174, 178, 195);
-    t.iconTray = MakeSolidSurf(cdeGreyTray, true, true);
-    t.trayText = RGB(18, 20, 26);
-
-    // Switch well: darker sunken neutral grey groove
-    COLORREF wellC = RGB(148, 152, 170);
-    t.switchWell = MakeSolidSurf(wellC, true, false);
-
-    // Workspace buttons: beveled neutral grey with dark labels
-    COLORREF wsBtn = RGB(174, 178, 195);
-    t.wsNormal = MakeSolidSurf(wsBtn, false, false);
-    t.wsNormalText = RGB(18, 20, 26);
-
-    // Active workspace: darker sunken neutral grey with dark outline
-    COLORREF wsActive = RGB(138, 142, 160);
-    t.activeWs = MakeSolidSurf(wsActive, true, false);
-    t.activeWsText = RGB(18, 20, 26);
-    t.activeWsOutline = RGB(70, 74, 86);
-
-    // Calendar widget
-    t.calBannerBg = RGB(148, 152, 170);
-    t.calBannerText = RGB(18, 20, 26);
-    t.calPageBg = RGB(246, 247, 250);
-    t.calPageText = RGB(20, 22, 30);
-
-    // Clock widget
-    t.clockFaceBg = RGB(188, 192, 206);
-    t.clockHands = RGB(20, 22, 28);
-    t.menuTitle = MakeSolidSurf(t.calBannerBg, false, false);
-    t.menuFrame = t.panel;
-    t.menuHilite = t.activeWs;
-    t.menuHiliteText = t.activeWsText;
-    return t;
 }
 
 static ThemePalette BuildWindowsTheme() {
     ThemePalette t{};
     t.usingBBLean = false;
-    InitPermanentCdeGrey(t);
+    t.is070 = false;
+
+    DWORD lightVal = 1;
+    if (!ReadRegDword(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      L"SystemUsesLightTheme", lightVal)) {
+        ReadRegDword(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", lightVal);
+    }
+    bool isLight = (lightVal != 0);
 
     DWORD accentAbgr = 0;
     bool hasAccent = ReadRegDword(HKEY_CURRENT_USER,
         L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", accentAbgr);
-    COLORREF cdeSlate = RGB(106, 136, 168);
+    COLORREF fallbackAccent = RGB(76, 122, 178);
     COLORREF accent = hasAccent
         ? RGB(accentAbgr & 0xFF, (accentAbgr >> 8) & 0xFF, (accentAbgr >> 16) & 0xFF)
-        : cdeSlate;
+        : fallbackAccent;
 
     NONCLIENTMETRICSW ncm{};
     ncm.cbSize = sizeof(ncm);
@@ -937,33 +871,59 @@ static ThemePalette BuildWindowsTheme() {
         t.fontName = L"Segoe UI";
     }
 
-    COLORREF trayC = MixColor(t.panel.color, accent, 0.25);
+    COLORREF basePanel = isLight ? RGB(228, 232, 238) : RGB(42, 45, 52);
+    COLORREF baseWell  = isLight ? RGB(206, 211, 220) : RGB(30, 32, 38);
+    COLORREF baseBtn   = isLight ? RGB(234, 237, 242) : RGB(54, 58, 67);
+    COLORREF baseBtnP  = isLight ? RGB(196, 202, 214) : RGB(33, 36, 43);
+
+    t.panel = MakeSolidSurf(basePanel, false, false);
+    t.well = MakeSolidSurf(baseWell, true, false);
+    t.button = MakeSolidSurf(baseBtn, false, false);
+    t.buttonPressed = MakeSolidSurf(baseBtnP, true, false);
+    t.clockSurf = t.panel;
+    t.clockSurf.parentRelative = true;
+
+    t.panelText = AutoContrastText(basePanel);
+    t.buttonPicColor = MixColor(t.panelText, basePanel, 0.22);
+    t.borderColor = isLight ? RGB(130, 136, 148) : RGB(74, 79, 90);
+
+    COLORREF trayC = MixColor(basePanel, accent, isLight ? 0.16 : 0.14);
     t.iconTray = MakeSolidSurf(trayC, true, true);
     t.trayText = AutoContrastText(trayC);
 
-    COLORREF wsBase = MixColor(t.panel.color, accent, 0.35);
-    t.switchWell = MakeSolidSurf(ScaleColor(t.panel.color, 0.90), true, false);
+    COLORREF wsBase = MixColor(baseBtn, accent, isLight ? 0.24 : 0.20);
+    t.switchWell = MakeSolidSurf(baseWell, true, false);
     t.wsNormal = MakeSolidSurf(wsBase, false, false);
-    t.wsNormalText = AutoContrastText(t.wsNormal.color);
+    t.wsNormalText = AutoContrastText(wsBase);
 
-    COLORREF wsAct = MixColor(wsBase, RGB(24, 34, 48), 0.18);
-    if (std::abs(ColorLuminance(wsAct) - ColorLuminance(t.wsNormal.color)) < 20) {
-        wsAct = (ColorLuminance(t.wsNormal.color) > 128) ? ScaleColor(t.wsNormal.color, 0.74) : MixColor(t.wsNormal.color, RGB(230, 238, 248), 0.28);
+    COLORREF wsAct = MixColor(accent, basePanel, isLight ? 0.18 : 0.22);
+    if (std::abs(ColorLuminance(wsAct) - ColorLuminance(wsBase)) < 24) {
+        wsAct = isLight ? ScaleColor(accent, 0.82) : MixColor(accent, RGB(235, 240, 248), 0.20);
     }
     t.activeWs = MakeSolidSurf(wsAct, true, false);
-    t.activeWs.colorTo = ScaleColor(wsAct, 0.90);
+    t.activeWs.colorTo = ScaleColor(wsAct, 0.88);
     t.activeWs.gradient = true;
     t.activeWs.texType = BB_TEX_VERTICAL;
-    t.activeWsText = AutoContrastText(t.activeWs.color);
+    t.activeWsText = AutoContrastText(wsAct);
     t.activeWsOutline = accent;
 
     t.calBannerBg = accent;
     t.calBannerText = AutoContrastText(t.calBannerBg);
-    t.clockFaceBg = MixColor(trayC, RGB(224, 228, 238), 0.35);
+    t.calPageBg = isLight ? RGB(248, 249, 252) : RGB(35, 38, 46);
+    t.calPageText = isLight ? RGB(22, 24, 32) : RGB(238, 241, 247);
+
+    t.clockFaceBg = isLight
+        ? MixColor(trayC, RGB(246, 248, 252), 0.55)
+        : MixColor(trayC, RGB(30, 33, 41), 0.45);
     t.clockHands = AutoContrastText(t.clockFaceBg);
-    t.menuTitle = MakeSolidSurf(t.calBannerBg, false, false);
-    t.menuTitleText = t.calBannerText;
+
+    t.ledOn = RGB(236, 212, 54);
+    t.ledOff = isLight ? RGB(132, 138, 146) : RGB(84, 89, 98);
+
+    t.menuTitle = MakeSolidSurf(accent, false, false);
+    t.menuTitleText = AutoContrastText(accent);
     t.menuFrame = t.panel;
+    t.menuFrameText = t.panelText;
     t.menuHilite = t.activeWs;
     t.menuHiliteText = t.activeWsText;
     return t;
@@ -1725,11 +1685,16 @@ static bool ReadBBLeanStyle(HWND hBB, AppState* app, ThemePalette& out) {
     bb.calPageBg = MixColor(menuFrame.surf.color, menuFrame.surf.colorTo, 0.5);
     bb.calPageText = AutoContrastText(bb.calPageBg);
 
-    COLORREF clkMid = MixColor(bb.clockSurf.color, bb.clockSurf.colorTo, 0.5);
-    bb.clockFaceBg = (ColorLuminance(clkMid) > 128)
-        ? MixColor(clkMid, RGB(255, 255, 255), 0.25)
-        : MixColor(clkMid, RGB(255, 255, 255), 0.14);
-    bb.clockHands = AutoContrastText(bb.clockFaceBg);
+    COLORREF clkBgMid = bb.clockSurf.parentRelative
+        ? (bb.iconTray.parentRelative ? panelMid : trayMid)
+        : MixColor(bb.clockSurf.color, bb.clockSurf.colorTo, 0.5);
+    bb.clockFaceBg = (ColorLuminance(clkBgMid) > 128)
+        ? MixColor(clkBgMid, RGB(255, 255, 255), 0.25)
+        : MixColor(clkBgMid, RGB(255, 255, 255), 0.14);
+    COLORREF clkTextCand = tbClock.hasText ? tbClock.textColor : bb.trayText;
+    bb.clockHands = (std::abs(ColorLuminance(clkTextCand) - ColorLuminance(clkBgMid)) >= 65)
+        ? clkTextCand
+        : AutoContrastText(clkBgMid);
 
     bb.ledOff = ScaleColor(panelMid, 0.55);
     bb.ledOn = (ColorLuminance(menuHilite.surf.color) > 140)
@@ -1772,7 +1737,7 @@ static void RefreshTheme(AppState* app) {
         }
     }
     if (!bbLoaded) {
-        next = app->useCdeColors ? BuildCdeClassicTheme() : BuildWindowsTheme();
+        next = BuildWindowsTheme();
         app->wsNames = app->customWsNames;
         if (app->wsNames.empty()) {
             app->wsNames = { L"One", L"Two", L"Three", L"Four" };
@@ -1907,7 +1872,7 @@ static HICON LoadIconByFileOrGdiplus(const std::wstring& filePath, int desiredSi
     return LoadImageFileGdiplus(filePath, desiredSize);
 }
 
-static HICON ResolveWslIcon(const std::wstring& path, int desiredSize) {
+static HICON ResolveWslIcon(const std::wstring& path, int desiredSize, bool allowWslExeFallback = true) {
     std::wstring distro, linuxPath;
     if (!ParseWslUncPath(path, distro, linuxPath)) return nullptr;
 
@@ -1957,6 +1922,10 @@ static HICON ResolveWslIcon(const std::wstring& path, int desiredSize) {
         }
     }
 
+    if (!allowWslExeFallback) {
+        return nullptr;
+    }
+
     wchar_t sysDir[MAX_PATH]{};
     GetSystemDirectoryW(sysDir, MAX_PATH);
     std::wstring wslExe = std::wstring(sysDir) + L"\\wsl.exe";
@@ -1987,7 +1956,8 @@ static HICON ExtractFromModuleIndex(const std::wstring& modPath, int iconIndex, 
     return hFallback;
 }
 
-static bool TryResolveWslFromArgs(const std::wstring& args, const std::wstring& lnkPath, int desiredSize, HICON& outIcon) {
+static bool TryResolveWslFromArgs(const std::wstring& args, const std::wstring& lnkPath, int desiredSize,
+                                  HICON& outIcon, bool allowWslExeFallback = true) {
     // Parse -d <distro> if present (typical for WSLg Start Menu .lnk shortcuts)
     std::wstring distro;
     std::wstring lowArgs = ToLowerW(args);
@@ -2030,12 +2000,12 @@ static bool TryResolveWslFromArgs(const std::wstring& args, const std::wstring& 
     }
     if (!appName.empty()) {
         std::wstring deskPath = L"\\\\wsl.localhost\\" + distro + L"\\usr\\share\\applications\\" + appName + L".desktop";
-        outIcon = ResolveWslIcon(deskPath, desiredSize);
+        outIcon = ResolveWslIcon(deskPath, desiredSize, allowWslExeFallback);
         if (outIcon) return true;
         std::wstring lowName = ToLowerW(appName);
         if (lowName != appName) {
             deskPath = L"\\\\wsl.localhost\\" + distro + L"\\usr\\share\\applications\\" + lowName + L".desktop";
-            outIcon = ResolveWslIcon(deskPath, desiredSize);
+            outIcon = ResolveWslIcon(deskPath, desiredSize, allowWslExeFallback);
             if (outIcon) return true;
         }
     }
@@ -2055,45 +2025,58 @@ static HICON LoadShortcutIcon(const std::wstring& lnkPath, int desiredSize, int 
         if (SUCCEEDED(hrQi)) {
             HRESULT hrLoad = pPersistFile->Load(lnkPath.c_str(), STGM_READ);
             if (SUCCEEDED(hrLoad)) {
-                wchar_t iconPath[MAX_PATH]{};
-                int iconIndex = 0;
-                if (SUCCEEDED(pShellLink->GetIconLocation(iconPath, MAX_PATH, &iconIndex)) && iconPath[0] != L'\0') {
-                    wchar_t expanded[MAX_PATH]{};
-                    ExpandEnvironmentStringsW(iconPath, expanded, MAX_PATH);
-                    std::wstring expStr(expanded);
-                    std::wstring expLow = ToLowerW(expStr);
-                    bool isGenericWslHost = (expLow.find(L"wslg.exe") != std::wstring::npos ||
-                                             expLow.find(L"wsl.exe") != std::wstring::npos);
-                    if (!isGenericWslHost) {
-                        if (expLow.size() >= 4 && expLow.rfind(L".ico") == expLow.size() - 4) {
-                            hIcon = static_cast<HICON>(LoadImageW(nullptr, expanded, IMAGE_ICON,
-                                                                  desiredSize, desiredSize, LR_LOADFROMFILE));
-                        } else if (expLow.size() >= 4 &&
-                                   (expLow.rfind(L".png") == expLow.size() - 4 ||
-                                    expLow.rfind(L".bmp") == expLow.size() - 4 ||
-                                    expLow.rfind(L".jpg") == expLow.size() - 4)) {
-                            hIcon = LoadImageFileGdiplus(expStr, desiredSize);
-                        }
-                        if (!hIcon) {
-                            hIcon = ExtractFromModuleIndex(expStr, iconIndex, desiredSize);
+                wchar_t target[MAX_PATH]{};
+                wchar_t args[1024]{};
+                pShellLink->GetArguments(args, 1024);
+                bool hasTarget = SUCCEEDED(pShellLink->GetPath(target, MAX_PATH, nullptr, SLGP_UNCPRIORITY)) && target[0] != L'\0';
+                std::wstring tgtLow = hasTarget ? ToLowerW(target) : std::wstring();
+                bool isWslTarget = hasTarget && (tgtLow.find(L"wslg.exe") != std::wstring::npos ||
+                                                 tgtLow.find(L"wsl.exe") != std::wstring::npos);
+
+                // For WSLg Start Menu shortcuts, prefer native full-size Linux PNG/ICO over the shrunken Tux-overlaid .ico
+                if (isWslTarget) {
+                    HICON hWsl = nullptr;
+                    if (TryResolveWslFromArgs(args, lnkPath, desiredSize, hWsl, false) && hWsl) {
+                        hIcon = hWsl;
+                    }
+                }
+
+                if (!hIcon) {
+                    wchar_t iconPath[MAX_PATH]{};
+                    int iconIndex = 0;
+                    if (SUCCEEDED(pShellLink->GetIconLocation(iconPath, MAX_PATH, &iconIndex)) && iconPath[0] != L'\0') {
+                        wchar_t expanded[MAX_PATH]{};
+                        ExpandEnvironmentStringsW(iconPath, expanded, MAX_PATH);
+                        std::wstring expStr(expanded);
+                        std::wstring expLow = ToLowerW(expStr);
+                        bool isGenericWslHost = (expLow.find(L"wslg.exe") != std::wstring::npos ||
+                                                 expLow.find(L"wsl.exe") != std::wstring::npos);
+                        if (!isGenericWslHost) {
+                            if (expLow.size() >= 4 && expLow.rfind(L".ico") == expLow.size() - 4) {
+                                hIcon = static_cast<HICON>(LoadImageW(nullptr, expanded, IMAGE_ICON,
+                                                                      desiredSize, desiredSize, LR_LOADFROMFILE));
+                            } else if (expLow.size() >= 4 &&
+                                       (expLow.rfind(L".png") == expLow.size() - 4 ||
+                                        expLow.rfind(L".bmp") == expLow.size() - 4 ||
+                                        expLow.rfind(L".jpg") == expLow.size() - 4)) {
+                                hIcon = LoadImageFileGdiplus(expStr, desiredSize);
+                            }
+                            if (!hIcon) {
+                                hIcon = ExtractFromModuleIndex(expStr, iconIndex, desiredSize);
+                            }
                         }
                     }
                 }
-                if (!hIcon) {
-                    wchar_t target[MAX_PATH]{};
-                    wchar_t args[1024]{};
-                    pShellLink->GetArguments(args, 1024);
-                    if (SUCCEEDED(pShellLink->GetPath(target, MAX_PATH, nullptr, SLGP_UNCPRIORITY)) && target[0] != L'\0') {
-                        std::wstring tgtLow = ToLowerW(target);
-                        if (tgtLow.find(L"wslg.exe") != std::wstring::npos || tgtLow.find(L"wsl.exe") != std::wstring::npos) {
-                            HICON hWsl = nullptr;
-                            if (TryResolveWslFromArgs(args, lnkPath, desiredSize, hWsl) && hWsl) {
-                                hIcon = hWsl;
-                            }
+
+                if (!hIcon && hasTarget) {
+                    if (isWslTarget) {
+                        HICON hWsl = nullptr;
+                        if (TryResolveWslFromArgs(args, lnkPath, desiredSize, hWsl, true) && hWsl) {
+                            hIcon = hWsl;
                         }
-                        if (!hIcon) {
-                            hIcon = LoadScaledIcon(target, desiredSize, depth + 1);
-                        }
+                    }
+                    if (!hIcon) {
+                        hIcon = LoadScaledIcon(target, desiredSize, depth + 1);
                     }
                 }
             } else {
@@ -2959,7 +2942,6 @@ static void SaveConfigToPath(AppState* app, const wchar_t* ini) {
     _snwprintf(buf, 64, L"%d", app->posY);
     WritePrivateProfileStringW(L"Window", L"PosY", buf, ini);
     WritePrivateProfileStringW(L"Window", L"AnchorBottomCenter", app->anchorBottomCenter ? L"1" : L"0", ini);
-    WritePrivateProfileStringW(L"Window", L"UseCdeColors", app->useCdeColors ? L"1" : L"0", ini);
     WritePrivateProfileStringW(L"Window", L"DebugLog", app->debugLog ? L"1" : L"0", ini);
     _snwprintf(buf, 64, L"%d", app->activeWorkspace);
     WritePrivateProfileStringW(L"Window", L"ActiveWorkspace", buf, ini);
@@ -3038,7 +3020,6 @@ static bool LoadConfigFromPath(AppState* app, const wchar_t* ini) {
     app->posY = GetPrivateProfileIntW(L"Window", L"PosY", -1, ini);
     int defAnchor = (app->posX < 0 || app->posY < 0) ? 1 : 0;
     app->anchorBottomCenter = (GetPrivateProfileIntW(L"Window", L"AnchorBottomCenter", defAnchor, ini) != 0);
-    app->useCdeColors = (GetPrivateProfileIntW(L"Window", L"UseCdeColors", 1, ini) != 0);
     app->debugLog = (GetPrivateProfileIntW(L"Window", L"DebugLog", 0, ini) != 0);
 
     int wsCount = std::max(1, std::min(MAX_WORKSPACES, static_cast<int>(
@@ -3562,7 +3543,8 @@ static void ComputeLayout(AppState* app) {
     const int trayTop = topY + arrowH + 1;    // 16
     const int trayBottom = topY + widgetH + 1; // 61
 
-    app->winMenuBtnRect = { 2, 4, HANDLE_WIDTH - 2, 4 + (HANDLE_WIDTH - 4) };
+    int btnPad = (HANDLE_WIDTH - HANDLE_BTN_SIZE) / 2;
+    app->winMenuBtnRect = { btnPad, 4, btnPad + HANDLE_BTN_SIZE, 4 + HANDLE_BTN_SIZE };
 
     int x = HANDLE_WIDTH + 3;
     int leftTrayStart = x - 1;
@@ -3627,9 +3609,10 @@ static void ComputeLayout(AppState* app) {
     app->rightTrayRect = { rightTrayStart, trayTop, rightTrayEnd, trayBottom };
 
     app->panelWidth = (app->rightSlots.empty() ? x : (x - SLOT_GAP + 3)) + HANDLE_WIDTH;
+    int rBtnLeft = app->panelWidth - HANDLE_WIDTH + btnPad;
     app->minBtnRect = {
-        app->panelWidth - HANDLE_WIDTH + 2, 4,
-        app->panelWidth - 2, 4 + (HANDLE_WIDTH - 4)
+        rBtnLeft, 4,
+        rBtnLeft + HANDLE_BTN_SIZE, 4 + HANDLE_BTN_SIZE
     };
     SyncPanelTooltips(app);
 }
@@ -3793,8 +3776,15 @@ static void DrawClockWidget(HDC hdc, AppState* app) {
     const RECT& rc = app->clockRect;
     bool pressed = (app->pressedTarget.zone == HitZone::ClockWidget);
 
-    if (th.usingBBLean && !th.clockSurf.parentRelative) {
-        DrawStyledSurface(hdc, rc, th.clockSurf, th.borderColor, pressed, !th.clockSurf.flat, th.is070);
+    if (th.usingBBLean) {
+        if (!th.clockSurf.parentRelative) {
+            DrawStyledSurface(hdc, rc, th.clockSurf, th.borderColor, pressed, !th.clockSurf.flat, th.is070);
+        } else if (pressed) {
+            COLORREF trayMid = th.iconTray.parentRelative
+                ? MixColor(th.panel.color, th.panel.colorTo, 0.5)
+                : MixColor(th.iconTray.color, th.iconTray.colorTo, 0.5);
+            DrawBevelEdge(hdc, rc, false, trayMid);
+        }
     }
 
     SYSTEMTIME st{};
@@ -3810,27 +3800,33 @@ static void DrawClockWidget(HDC hdc, AppState* app) {
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-    // Subtle 3D dial rim + smooth dial face
-    COLORREF rimDark = MixColor(th.clockFaceBg, RGB(0, 0, 0), 0.45);
-    COLORREF rimLight = MixColor(th.clockFaceBg, RGB(255, 255, 255), 0.40);
-    Gdiplus::SolidBrush dialBr(ToGdiplusColor(th.clockFaceBg));
-    g.FillEllipse(&dialBr, cx - r, cy - r, r * 2.0f, r * 2.0f);
+    COLORREF handCol = th.clockHands;
+    COLORREF tickMinorCol = th.usingBBLean
+        ? MixColor(th.clockHands, th.iconTray.parentRelative ? th.panel.color : th.iconTray.color, 0.35)
+        : MixColor(th.clockHands, th.clockFaceBg, 0.35);
 
-    Gdiplus::Pen rimLightPen(ToGdiplusColor(rimLight), 1.0f);
-    g.DrawArc(&rimLightPen, cx - r + 0.8f, cy - r + 0.8f, (r - 0.8f) * 2.0f, (r - 0.8f) * 2.0f, 135.0f, 180.0f);
+    if (!th.usingBBLean) {
+        // Windows stand-alone mode: smooth anti-aliased dial face with subtle 3D rim
+        COLORREF rimDark = MixColor(th.clockFaceBg, RGB(0, 0, 0), 0.45);
+        COLORREF rimLight = MixColor(th.clockFaceBg, RGB(255, 255, 255), 0.40);
+        Gdiplus::SolidBrush dialBr(ToGdiplusColor(th.clockFaceBg));
+        g.FillEllipse(&dialBr, cx - r, cy - r, r * 2.0f, r * 2.0f);
 
-    Gdiplus::Pen rimPen(ToGdiplusColor(rimDark), 1.2f);
-    g.DrawEllipse(&rimPen, cx - r, cy - r, r * 2.0f, r * 2.0f);
+        Gdiplus::Pen rimLightPen(ToGdiplusColor(rimLight), 1.0f);
+        g.DrawArc(&rimLightPen, cx - r + 0.8f, cy - r + 0.8f, (r - 0.8f) * 2.0f, (r - 0.8f) * 2.0f, 135.0f, 180.0f);
 
-    // Hour tick marks
-    COLORREF minorTickCol = MixColor(th.clockHands, th.clockFaceBg, 0.35);
-    Gdiplus::Pen majorTickPen(ToGdiplusColor(th.clockHands), 1.4f);
-    Gdiplus::Pen minorTickPen(ToGdiplusColor(minorTickCol), 1.0f);
+        Gdiplus::Pen rimPen(ToGdiplusColor(rimDark), 1.2f);
+        g.DrawEllipse(&rimPen, cx - r, cy - r, r * 2.0f, r * 2.0f);
+    }
+
+    // Hour tick marks (frameless bbAnalog style under bbLean, dial-mounted under Windows)
+    Gdiplus::Pen majorTickPen(ToGdiplusColor(handCol), 1.3f);
+    Gdiplus::Pen minorTickPen(ToGdiplusColor(tickMinorCol), 1.0f);
     for (int i = 0; i < 12; ++i) {
         double ang = (i * 30.0 - 90.0) * 3.14159265358979323846 / 180.0;
         bool isMajor = ((i % 3) == 0);
-        Gdiplus::REAL innerR = r - (isMajor ? 4.2f : 2.6f);
-        Gdiplus::REAL outerR = r - 1.3f;
+        Gdiplus::REAL innerR = r - (isMajor ? 3.8f : 2.0f);
+        Gdiplus::REAL outerR = r - 0.8f;
         Gdiplus::REAL x1 = cx + innerR * static_cast<Gdiplus::REAL>(std::cos(ang));
         Gdiplus::REAL y1 = cy + innerR * static_cast<Gdiplus::REAL>(std::sin(ang));
         Gdiplus::REAL x2 = cx + outerR * static_cast<Gdiplus::REAL>(std::cos(ang));
@@ -3840,7 +3836,7 @@ static void DrawClockWidget(HDC hdc, AppState* app) {
 
     // Hour hand
     double hAng = (((st.wHour % 12) + st.wMinute / 60.0) * 30.0 - 90.0) * 3.14159265358979323846 / 180.0;
-    Gdiplus::Pen hPen(ToGdiplusColor(th.clockHands), 2.2f);
+    Gdiplus::Pen hPen(ToGdiplusColor(handCol), 2.1f);
     hPen.SetStartCap(Gdiplus::LineCapRound);
     hPen.SetEndCap(Gdiplus::LineCapRound);
     g.DrawLine(&hPen, cx, cy,
@@ -3849,27 +3845,27 @@ static void DrawClockWidget(HDC hdc, AppState* app) {
 
     // Minute hand
     double mAng = ((st.wMinute + st.wSecond / 60.0) * 6.0 - 90.0) * 3.14159265358979323846 / 180.0;
-    Gdiplus::Pen mPen(ToGdiplusColor(th.clockHands), 1.6f);
+    Gdiplus::Pen mPen(ToGdiplusColor(handCol), 1.5f);
     mPen.SetStartCap(Gdiplus::LineCapRound);
     mPen.SetEndCap(Gdiplus::LineCapRound);
     g.DrawLine(&mPen, cx, cy,
                cx + (r * 0.78f) * static_cast<Gdiplus::REAL>(std::cos(mAng)),
                cy + (r * 0.78f) * static_cast<Gdiplus::REAL>(std::sin(mAng)));
 
-    // Second hand
+    // Second hand (with counterweight tail like bbAnalog)
     double sAng = (st.wSecond * 6.0 - 90.0) * 3.14159265358979323846 / 180.0;
-    Gdiplus::Pen sPen(Gdiplus::Color(255, 212, 68, 68), 1.1f);
+    Gdiplus::Pen sPen(Gdiplus::Color(255, 204, 68, 68), 1.0f);
     sPen.SetStartCap(Gdiplus::LineCapRound);
     sPen.SetEndCap(Gdiplus::LineCapRound);
     g.DrawLine(&sPen,
-               cx - (r * 0.18f) * static_cast<Gdiplus::REAL>(std::cos(sAng)),
-               cy - (r * 0.18f) * static_cast<Gdiplus::REAL>(std::sin(sAng)),
+               cx - (r * 0.20f) * static_cast<Gdiplus::REAL>(std::cos(sAng)),
+               cy - (r * 0.20f) * static_cast<Gdiplus::REAL>(std::sin(sAng)),
                cx + (r * 0.84f) * static_cast<Gdiplus::REAL>(std::cos(sAng)),
                cy + (r * 0.84f) * static_cast<Gdiplus::REAL>(std::sin(sAng)));
 
     // Center hub
-    Gdiplus::SolidBrush hubBr(ToGdiplusColor(th.clockHands));
-    g.FillEllipse(&hubBr, cx - 2.0f, cy - 2.0f, 4.0f, 4.0f);
+    Gdiplus::SolidBrush hubBr(ToGdiplusColor(handCol));
+    g.FillEllipse(&hubBr, cx - 1.6f, cy - 1.6f, 3.2f, 3.2f);
 }
 
 static void DrawCalendarWidget(HDC hdc, AppState* app) {
@@ -5063,7 +5059,7 @@ static std::wstring GetTooltipTextForTarget(AppState* app, const HitTarget& ht) 
             }
             return lbl;
         }
-        case HitZone::WinMenuBtn:   return L"Window Menu";
+        case HitZone::WinMenuBtn:   return L"Panel Menu";
         case HitZone::MinimizeBtn:  return L"Minimize Panel";
         case HitZone::LockBtn:      return L"Lock Workstation";
         case HitZone::ExitBtn:      return L"Exit / Shut Down";
@@ -5113,17 +5109,6 @@ static HitTarget HitTestMain(AppState* app, POINT pt) {
     return {};
 }
 
-static void ShowSystemMenu(HWND hwnd, POINT pt) {
-    HMENU hSys = GetSystemMenu(hwnd, FALSE);
-    if (!hSys) return;
-    SetForegroundWindow(hwnd);
-    int cmd = TrackPopupMenu(hSys, TPM_LEFTBUTTON | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-                             pt.x, pt.y, 0, hwnd, nullptr);
-    if (cmd > 0) {
-        PostMessageW(hwnd, WM_SYSCOMMAND, static_cast<WPARAM>(cmd), MAKELPARAM(pt.x, pt.y));
-    }
-}
-
 static void TriggerShutdownDialog(HWND hwndOwner) {
     HMODULE hShell = LoadLibraryW(L"shell32.dll");
     if (hShell) {
@@ -5154,7 +5139,6 @@ static void TriggerShutdownDialog(HWND hwndOwner) {
 static void ShowMainContextMenu(AppState* app, POINT screenPt) {
     HMENU hMenu = CreatePopupMenu();
 
-    AppendMenuW(hMenu, MF_STRING, IDM_SHOW_WINDOW_SYSMENU, L"Window System Menu...");
     if (app->hBB && IsWindow(app->hBB)) {
         DWORD_PTR stickyRes = 0;
         bool isSticky = (SendMessageTimeoutW(
@@ -5163,31 +5147,17 @@ static void ShowMainContextMenu(AppState* app, POINT screenPt) {
             SMTO_ABORTIFHUNG | SMTO_NORMAL, 200, &stickyRes) != 0) && (stickyRes != 0);
         AppendMenuW(hMenu, MF_STRING | (isSticky ? MF_CHECKED : 0),
                     IDM_TOGGLE_BB_STICKY, L"Show on All Workspaces (bbLean Sticky)");
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     }
-    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
-    AppendMenuW(hMenu, MF_STRING | (app->useCdeColors ? MF_CHECKED : 0),
-                IDM_TOGGLE_CDE_THEME, L"Classic CDE 1.0 Palette (Monochrome Grey)");
     const wchar_t* themeLabel = app->theme.usingBBLean
         ? L"Reload bbLean Style"
-        : L"Reload Theme";
+        : L"Reload Windows Theme";
     AppendMenuW(hMenu, MF_STRING, IDM_RELOAD_THEME, themeLabel);
-    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-
-    AppendMenuW(hMenu, MF_STRING | (static_cast<int>(app->leftSlots.size()) >= MAX_SLOTS_PER_SIDE ? MF_GRAYED : 0),
-                IDM_ADD_ICON_LEFT, L"Add Icon (Left)");
-    AppendMenuW(hMenu, MF_STRING | (app->leftSlots.empty() ? MF_GRAYED : 0),
-                IDM_DEL_ICON_LEFT, L"Delete Icon (Left)");
-    AppendMenuW(hMenu, MF_STRING | (static_cast<int>(app->rightSlots.size()) >= MAX_SLOTS_PER_SIDE ? MF_GRAYED : 0),
-                IDM_ADD_ICON_RIGHT, L"Add Icon (Right)");
-    AppendMenuW(hMenu, MF_STRING | (app->rightSlots.empty() ? MF_GRAYED : 0),
-                IDM_DEL_ICON_RIGHT, L"Delete Icon (Right)");
-    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-
-    AppendMenuW(hMenu, MF_STRING, IDM_MINIMIZE_PANEL, L"Minimize");
     AppendMenuW(hMenu, MF_STRING | (app->anchorBottomCenter ? MF_CHECKED : 0),
                 IDM_RESET_POS, L"Anchor Bottom-Center");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
     bool hasSavedState = (!app->savedIniPath.empty() &&
                           GetFileAttributesW(app->savedIniPath.c_str()) != INVALID_FILE_ATTRIBUTES);
     AppendMenuW(hMenu, MF_STRING, IDM_SAVE_STATE, L"Save Panel State");
@@ -5195,10 +5165,13 @@ static void ShowMainContextMenu(AppState* app, POINT screenPt) {
                 IDM_RESTORE_SAVED_STATE, L"Restore Saved State...");
     AppendMenuW(hMenu, MF_STRING, IDM_RESTORE_PANEL, L"Restore Default Panel...");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+
+    AppendMenuW(hMenu, MF_STRING, IDM_MINIMIZE_PANEL, L"Minimize");
     AppendMenuW(hMenu, MF_STRING, IDM_EXIT_PANEL, L"Exit bbFrontPanel");
 
     SetForegroundWindow(app->hwndMain);
-    TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, app->hwndMain, nullptr);
+    TrackPopupMenu(hMenu, TPM_LEFTALIGN | TPM_LEFTBUTTON | TPM_RIGHTBUTTON,
+                   screenPt.x, screenPt.y, 0, app->hwndMain, nullptr);
     DestroyMenu(hMenu);
 }
 
@@ -5892,7 +5865,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (clicked.zone == HitZone::WinMenuBtn) {
                 POINT spt{ app->winMenuBtnRect.left, app->winMenuBtnRect.bottom };
                 ClientToScreen(hwnd, &spt);
-                ShowSystemMenu(hwnd, spt);
+                ShowMainContextMenu(app, spt);
             } else if (clicked.zone == HitZone::MinimizeBtn) {
                 CloseAllSubpanels(app);
                 ShowWindow(app->hwndCal, SW_HIDE);
@@ -5966,36 +5939,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     SyncBBLeanConnection(app);
                     RefreshTheme(app);
                     break;
-                case IDM_TOGGLE_CDE_THEME:
-                    app->useCdeColors = !app->useCdeColors;
-                    SaveConfig(app);
-                    RefreshTheme(app);
-                    break;
                 case IDM_TOGGLE_BB_STICKY:
                     if (app->hBB && IsWindow(app->hBB)) {
                         PostMessageW(app->hBB, BB_WORKSPACE, BBWS_TOGGLESTICKY, reinterpret_cast<LPARAM>(hwnd));
-                    }
-                    break;
-                case IDM_SHOW_WINDOW_SYSMENU: {
-                    POINT pt{ app->winMenuBtnRect.left, app->winMenuBtnRect.bottom };
-                    ClientToScreen(hwnd, &pt);
-                    ShowSystemMenu(hwnd, pt);
-                    break;
-                }
-                case IDM_ADD_ICON_LEFT:
-                    InsertSlotAt(app, 0, static_cast<int>(app->leftSlots.size()));
-                    break;
-                case IDM_DEL_ICON_LEFT:
-                    if (!app->leftSlots.empty()) {
-                        DeleteSlotAt(app, 0, static_cast<int>(app->leftSlots.size()) - 1);
-                    }
-                    break;
-                case IDM_ADD_ICON_RIGHT:
-                    InsertSlotAt(app, 1, static_cast<int>(app->rightSlots.size()));
-                    break;
-                case IDM_DEL_ICON_RIGHT:
-                    if (!app->rightSlots.empty()) {
-                        DeleteSlotAt(app, 1, static_cast<int>(app->rightSlots.size()) - 1);
                     }
                     break;
                 case IDM_MINIMIZE_PANEL:
@@ -6418,7 +6364,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
         GetBottomCenterPosition(nullptr, app.panelWidth, app.posX, app.posY);
     }
 
-    app.theme = app.useCdeColors ? BuildCdeClassicTheme() : BuildWindowsTheme();
+    app.theme = BuildWindowsTheme();
     RebuildFonts(&app);
 
     // Borderless normal window with WS_EX_APPWINDOW so bbLeanBar displays "bbFrontPanel" cleanly

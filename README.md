@@ -18,15 +18,15 @@ Written in **C++17** using **pure Win32 APIs** (`windows.h`, `shellapi.h`, `psap
 
 - **Native bbLean x64 Integration**
   - Automatically detects `BlackboxClass`, adds `bbFrontPanel.exe` to bbLean's `StickyWindows.ini` (and notifies `@BBCore.Reconfigure`) so the panel stays visible across all virtual workspaces.
-  - Keeps the classic CDE 1.0 neutral grey structural chassis (`#aeb2c3`), embossed handles, subpanel tab strip, Lock/EXIT controls, and subpanels while styling the flat icon tray, central workspace buttons, and calendar banner from the active bbLean style (`blackbox.rc` `session.styleFile`)—updating live on style/config changes.
+  - Styles the entire panel, handles, buttons, frameless analog clock, icon tray, central workspace buttons, calendar popup, and subpanels directly from the active bbLean style (`blackbox.rc` `session.styleFile`)—updating live on style/config changes.
   - Connects the dynamic 2-row Switch workspace grid (`cols = (count + 1) / 2`, adaptive text-measured width) to bbLean virtual workspaces (`BB_DESKTOPINFO`, `BB_WORKSPACE`, `@BBCore.SwitchToWorkspace`) and bidirectionally syncs `workspaceNames` in `blackbox.rc`.
 - **Native Windows Fallback**
-  - When bbLean is not active, renders the classic CDE 1.0 **grey & azzurro-slate** palette with subtle **Windows DWM accent** blending and system font (live updates on `WM_SYSCOLORCHANGE` / `WM_SETTINGCHANGE`).
+  - When bbLean is not active, automatically adapts to the native **Windows Light/Dark** mode, **Windows DWM accent** color, and system font (live updates on `WM_SYSCOLORCHANGE` / `WM_SETTINGCHANGE`).
   - Syncs with native Windows Virtual Desktops (`Win + Ctrl + Left/Right`) when multiple desktops exist, or falls back cleanly to the 4 classic CDE workspaces (`One`, `Two`, `Three`, `Four`) in pure stand-alone mode with local workspace name persistence in `bbFrontPanel.ini`.
 - **Normal Window Behavior & Positioning**
   - Borderless window (`WS_EX_APPWINDOW` + `WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU`) without `WS_EX_TOOLWINDOW`, appearing cleanly by name (`bbFrontPanel`) in `bbLeanBar` and the Windows taskbar.
   - Supports **Anchor Bottom-Center** (auto-recentering when adding/removing slots or changing display/work-area) as well as **free positioning** via draggable grips (persisted in `bbFrontPanel.ini`).
-  - Left handle window menu button (`[-]`), right handle minimize button (`[.]`, `SW_MINIMIZE`), and **Restore Front Panel...** (also accessible via `--restore` / `--reset`).
+  - Left handle panel menu button (`[-]`), right handle minimize button (`[.]`, `SW_MINIMIZE`), and **Restore Default Panel...** (also accessible via `--restore` / `--reset`).
 - **Compact CDE 1.0 / 1.2 Layout & Persistent Subpanels**
   - Crisp **32×32** flat desktop icon slots (`64px` panel height, clean blank empty slots) with analog + digital clock and clickable date widget opening an interactive monthly calendar popup.
   - Variable number of icon slots (defaults to the Solaris CDE 3 left + 5 right layout), dynamically editable via right-click (**Add Icon**, **Delete Icon**, **Move Left/Right**, **Add/Delete Subpanel**).
