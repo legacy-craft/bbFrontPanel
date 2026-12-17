@@ -1931,6 +1931,96 @@ static void ParseSvgDimensionsA(const std::string& svgUtf8, float& outW, float& 
     }
 }
 
+static bool RenderSvgDocumentToD2DDC5(IUnknown* pDC5, const std::string& svgBytes, int desiredSize,
+                                      const std::wstring& path) {
+    if (!pDC5 || svgBytes.empty() || desiredSize <= 0) return false;
+
+    void** dc5Vtbl = nullptr;
+    std::memcpy(&dc5Vtbl, pDC5, sizeof(dc5Vtbl));
+    if (!dc5Vtbl) return false;
+
+    // Verified Windows SDK COM vtable layout (IUnknown + ID2D1Resource + ID2D1RenderTarget +
+    // ID2D1DeviceContext + ID2D1DeviceContext1..4 = 115 slots; DC5[0]=CreateSvgDocument, DC5[1]=DrawSvgDocument).
+    using PFN_DC5_CreateSvgDocument = HRESULT (STDMETHODCALLTYPE*)(
+        void* thisPtr,
+        IStream* inputXmlStream,
+        D2D1_SIZE_F viewportSize,
+        IUnknown** svgDocument);
+    using PFN_DC5_DrawSvgDocument = void (STDMETHODCALLTYPE*)(
+        void* thisPtr,
+        IUnknown* svgDocument);
+
+    PFN_DC5_CreateSvgDocument pfnCreateSvgDocument = nullptr;
+    PFN_DC5_DrawSvgDocument pfnDrawSvgDocument = nullptr;
+    std::memcpy(&pfnCreateSvgDocument, &dc5Vtbl[115], sizeof(pfnCreateSvgDocument));
+    std::memcpy(&pfnDrawSvgDocument, &dc5Vtbl[116], sizeof(pfnDrawSvgDocument));
+    if (!pfnCreateSvgDocument || !pfnDrawSvgDocument) return false;
+
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, svgBytes.size());
+    if (!hMem) return false;
+    void* pMem = GlobalLock(hMem);
+    if (!pMem) {
+        GlobalFree(hMem);
+        return false;
+    }
+    std::memcpy(pMem, svgBytes.data(), svgBytes.size());
+    GlobalUnlock(hMem);
+
+    IStream* pStream = nullptr;
+    HRESULT hr = CreateStreamOnHGlobal(hMem, TRUE, &pStream);
+    if (FAILED(hr) || !pStream) {
+        GlobalFree(hMem);
+        DndLog(L"LoadSvgFileDirect2D CreateStreamOnHGlobal failed hr=0x%08X", static_cast<unsigned>(hr));
+        return false;
+    }
+
+    float svgW = 0.0f, svgH = 0.0f;
+    bool hasExplicitSize = false;
+    ParseSvgDimensionsA(svgBytes, svgW, svgH, hasExplicitSize);
+
+    float vpW = hasExplicitSize ? svgW : static_cast<float>(desiredSize);
+    float vpH = hasExplicitSize ? svgH : static_cast<float>(desiredSize);
+
+    IUnknown* pSvgDoc = nullptr;
+    bool ok = false;
+    hr = pfnCreateSvgDocument(pDC5, pStream, D2D1_SIZE_F{ vpW, vpH }, &pSvgDoc);
+    if (SUCCEEDED(hr) && pSvgDoc) {
+        // ID2D1DeviceContext5 single-inherits ID2D1RenderTarget (same vtable prefix slots 0..56).
+        ID2D1RenderTarget* pDrawRT = reinterpret_cast<ID2D1RenderTarget*>(pDC5);
+        pDrawRT->BeginDraw();
+        D2D1_COLOR_F clearCol{};
+        pDrawRT->Clear(&clearCol);
+        if (hasExplicitSize && svgW > 0.0f && svgH > 0.0f) {
+            float sx = static_cast<float>(desiredSize) / svgW;
+            float sy = static_cast<float>(desiredSize) / svgH;
+            float sc = (std::min)(sx, sy);
+            float dx = (static_cast<float>(desiredSize) - svgW * sc) * 0.5f;
+            float dy = (static_cast<float>(desiredSize) - svgH * sc) * 0.5f;
+            D2D1_MATRIX_3X2_F xf{};
+            xf._11 = sc;
+            xf._22 = sc;
+            xf._31 = dx;
+            xf._32 = dy;
+            pDrawRT->SetTransform(&xf);
+        }
+        pfnDrawSvgDocument(pDC5, pSvgDoc);
+        hr = pDrawRT->EndDraw(nullptr, nullptr);
+        if (SUCCEEDED(hr)) {
+            ok = true;
+        } else {
+            DndLog(L"LoadSvgFileDirect2D EndDraw failed hr=0x%08X path=%s",
+                   static_cast<unsigned>(hr), path.c_str());
+        }
+        pSvgDoc->Release();
+    } else {
+        DndLog(L"LoadSvgFileDirect2D CreateSvgDocument failed hr=0x%08X path=%s",
+               static_cast<unsigned>(hr), path.c_str());
+    }
+
+    pStream->Release();
+    return ok;
+}
+
 static HICON LoadSvgFileDirect2D(const std::wstring& path, int desiredSize) {
     if (path.empty() || desiredSize <= 0) return nullptr;
 
@@ -1957,169 +2047,285 @@ static HICON LoadSvgFileDirect2D(const std::wstring& path, int desiredSize) {
 
     static const GUID kIID_ID2D1Factory =
         { 0x06152247, 0x6f50, 0x465a, { 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07 } };
+    static const GUID kIID_ID2D1Factory1 =
+        { 0xbb12d362, 0xdaee, 0x4b9a, { 0xaa, 0x1d, 0x14, 0xba, 0x40, 0x1c, 0xfa, 0x1f } };
     static const GUID kIID_ID2D1DeviceContext5 =
         { 0x7836d248, 0x68cc, 0x4df6, { 0xb9, 0xe8, 0xde, 0x99, 0x1b, 0xf6, 0x2e, 0xb7 } };
-    static const GUID kCLSID_WICImagingFactory =
-        { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
-    static const GUID kIID_IWICImagingFactory =
-        { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
-    static const GUID kGUID_WICPixelFormat32bppPBGRA =
-        { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f } };
+    static const GUID kIID_IDXGIDevice =
+        { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };
 
-    IWICImagingFactory* pWicFactory = nullptr;
-    HRESULT hr = CoCreateInstance(kCLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                  kIID_IWICImagingFactory, reinterpret_cast<void**>(&pWicFactory));
-    if (FAILED(hr) || !pWicFactory) {
-        DndLog(L"LoadSvgFileDirect2D WIC CoCreateInstance failed hr=0x%08X", static_cast<unsigned>(hr));
-        return nullptr;
-    }
-
-    IWICBitmap* pWicBmp = nullptr;
-    ID2D1Factory* pD2DFactory = nullptr;
-    ID2D1RenderTarget* pRT = nullptr;
-    IUnknown* pDC5 = nullptr;
-    IStream* pStream = nullptr;
-    IUnknown* pSvgDoc = nullptr;
     HICON hIcon = nullptr;
 
-    do {
-        hr = pWicFactory->CreateBitmap(static_cast<UINT>(desiredSize), static_cast<UINT>(desiredSize),
-                                       kGUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &pWicBmp);
-        if (FAILED(hr) || !pWicBmp) {
-            DndLog(L"LoadSvgFileDirect2D WIC CreateBitmap failed hr=0x%08X", static_cast<unsigned>(hr));
-            break;
-        }
+    // Path 1: ID2D1DCRenderTarget + BindDC onto a 32bpp top-down DIBSection
+    // (supports QueryInterface(ID2D1DeviceContext5) on Windows 10 1703+/11, unlike CreateWicBitmapRenderTarget).
+    {
+        ID2D1Factory* pD2DFactory = nullptr;
+        ID2D1DCRenderTarget* pDCRT = nullptr;
+        IUnknown* pDC5 = nullptr;
+        HDC hMemDC = nullptr;
+        HBITMAP hDib = nullptr;
+        HGDIOBJ hOldBmp = nullptr;
+        void* pBits = nullptr;
 
-        hr = pD2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, kIID_ID2D1Factory, nullptr,
-                                 reinterpret_cast<void**>(&pD2DFactory));
-        if (FAILED(hr) || !pD2DFactory) {
-            DndLog(L"LoadSvgFileDirect2D D2D1CreateFactory failed hr=0x%08X", static_cast<unsigned>(hr));
-            break;
-        }
-
-        D2D1_RENDER_TARGET_PROPERTIES rtProps{};
-        rtProps.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
-        rtProps.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        rtProps.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
-        rtProps.dpiX = 96.0f;
-        rtProps.dpiY = 96.0f;
-        rtProps.usage = D2D1_RENDER_TARGET_USAGE_NONE;
-        rtProps.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
-
-        hr = pD2DFactory->CreateWicBitmapRenderTarget(pWicBmp, &rtProps, &pRT);
-        if (FAILED(hr) || !pRT) {
-            DndLog(L"LoadSvgFileDirect2D CreateWicBitmapRenderTarget failed hr=0x%08X", static_cast<unsigned>(hr));
-            break;
-        }
-
-        hr = pRT->QueryInterface(kIID_ID2D1DeviceContext5, reinterpret_cast<void**>(&pDC5));
-        if (FAILED(hr) || !pDC5) {
-            DndLog(L"LoadSvgFileDirect2D ID2D1DeviceContext5 unavailable hr=0x%08X", static_cast<unsigned>(hr));
-            break;
-        }
-
-        void** dc5Vtbl = nullptr;
-        std::memcpy(&dc5Vtbl, pDC5, sizeof(dc5Vtbl));
-        if (!dc5Vtbl) break;
-
-        // Verified Windows SDK COM vtable layout (IUnknown + ID2D1Resource + ID2D1RenderTarget +
-        // ID2D1DeviceContext + ID2D1DeviceContext1..4 = 115 slots; DC5[0]=CreateSvgDocument, DC5[1]=DrawSvgDocument).
-        using PFN_DC5_CreateSvgDocument = HRESULT (STDMETHODCALLTYPE*)(
-            void* thisPtr,
-            IStream* inputXmlStream,
-            D2D1_SIZE_F viewportSize,
-            IUnknown** svgDocument);
-        using PFN_DC5_DrawSvgDocument = void (STDMETHODCALLTYPE*)(
-            void* thisPtr,
-            IUnknown* svgDocument);
-
-        PFN_DC5_CreateSvgDocument pfnCreateSvgDocument = nullptr;
-        PFN_DC5_DrawSvgDocument pfnDrawSvgDocument = nullptr;
-        std::memcpy(&pfnCreateSvgDocument, &dc5Vtbl[115], sizeof(pfnCreateSvgDocument));
-        std::memcpy(&pfnDrawSvgDocument, &dc5Vtbl[116], sizeof(pfnDrawSvgDocument));
-        if (!pfnCreateSvgDocument || !pfnDrawSvgDocument) break;
-
-        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, svgBytes.size());
-        if (!hMem) break;
-        void* pMem = GlobalLock(hMem);
-        if (!pMem) {
-            GlobalFree(hMem);
-            break;
-        }
-        std::memcpy(pMem, svgBytes.data(), svgBytes.size());
-        GlobalUnlock(hMem);
-
-        hr = CreateStreamOnHGlobal(hMem, TRUE, &pStream);
-        if (FAILED(hr) || !pStream) {
-            GlobalFree(hMem);
-            DndLog(L"LoadSvgFileDirect2D CreateStreamOnHGlobal failed hr=0x%08X", static_cast<unsigned>(hr));
-            break;
-        }
-
-        float svgW = 0.0f, svgH = 0.0f;
-        bool hasExplicitSize = false;
-        ParseSvgDimensionsA(svgBytes, svgW, svgH, hasExplicitSize);
-
-        float vpW = hasExplicitSize ? svgW : static_cast<float>(desiredSize);
-        float vpH = hasExplicitSize ? svgH : static_cast<float>(desiredSize);
-
-        hr = pfnCreateSvgDocument(pDC5, pStream, D2D1_SIZE_F{ vpW, vpH }, &pSvgDoc);
-        if (FAILED(hr) || !pSvgDoc) {
-            DndLog(L"LoadSvgFileDirect2D CreateSvgDocument failed hr=0x%08X path=%s",
-                   static_cast<unsigned>(hr), path.c_str());
-            break;
-        }
-
-        ID2D1RenderTarget* pDrawRT = reinterpret_cast<ID2D1RenderTarget*>(pDC5);
-        pDrawRT->BeginDraw();
-        D2D1_COLOR_F clearCol{};
-        pDrawRT->Clear(&clearCol);
-        if (hasExplicitSize && svgW > 0.0f && svgH > 0.0f) {
-            float sx = static_cast<float>(desiredSize) / svgW;
-            float sy = static_cast<float>(desiredSize) / svgH;
-            float sc = (std::min)(sx, sy);
-            float dx = (static_cast<float>(desiredSize) - svgW * sc) * 0.5f;
-            float dy = (static_cast<float>(desiredSize) - svgH * sc) * 0.5f;
-            D2D1_MATRIX_3X2_F xf{};
-            xf._11 = sc;
-            xf._22 = sc;
-            xf._31 = dx;
-            xf._32 = dy;
-            pDrawRT->SetTransform(&xf);
-        }
-        pfnDrawSvgDocument(pDC5, pSvgDoc);
-        hr = pDrawRT->EndDraw(nullptr, nullptr);
-        if (FAILED(hr)) {
-            DndLog(L"LoadSvgFileDirect2D EndDraw failed hr=0x%08X path=%s",
-                   static_cast<unsigned>(hr), path.c_str());
-            break;
-        }
-
-        UINT stride = static_cast<UINT>(desiredSize) * 4;
-        std::vector<BYTE> pixels(stride * static_cast<UINT>(desiredSize), 0);
-        hr = pWicBmp->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data());
-        if (SUCCEEDED(hr)) {
-            Gdiplus::Bitmap gdipBmp(desiredSize, desiredSize, static_cast<INT>(stride),
-                                    PixelFormat32bppPARGB, pixels.data());
-            if (gdipBmp.GetLastStatus() == Gdiplus::Ok) {
-                gdipBmp.GetHICON(&hIcon);
-            } else {
-                DndLog(L"LoadSvgFileDirect2D Gdiplus Bitmap status=%d path=%s",
-                       static_cast<int>(gdipBmp.GetLastStatus()), path.c_str());
+        do {
+            HRESULT hr = pD2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, kIID_ID2D1Factory, nullptr,
+                                            reinterpret_cast<void**>(&pD2DFactory));
+            if (FAILED(hr) || !pD2DFactory) {
+                DndLog(L"LoadSvgFileDirect2D D2D1CreateFactory failed hr=0x%08X", static_cast<unsigned>(hr));
+                break;
             }
-        } else {
-            DndLog(L"LoadSvgFileDirect2D CopyPixels failed hr=0x%08X path=%s",
-                   static_cast<unsigned>(hr), path.c_str());
-        }
-    } while (false);
 
-    if (pSvgDoc) pSvgDoc->Release();
-    if (pStream) pStream->Release();
-    if (pDC5) pDC5->Release();
-    if (pRT) pRT->Release();
-    if (pD2DFactory) pD2DFactory->Release();
-    if (pWicBmp) pWicBmp->Release();
-    pWicFactory->Release();
+            D2D1_RENDER_TARGET_PROPERTIES rtProps{};
+            rtProps.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+            rtProps.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            rtProps.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+            rtProps.dpiX = 96.0f;
+            rtProps.dpiY = 96.0f;
+            rtProps.usage = D2D1_RENDER_TARGET_USAGE_NONE;
+            rtProps.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
+
+            hr = pD2DFactory->CreateDCRenderTarget(&rtProps, &pDCRT);
+            if (FAILED(hr) || !pDCRT) {
+                rtProps.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+                hr = pD2DFactory->CreateDCRenderTarget(&rtProps, &pDCRT);
+            }
+            if (FAILED(hr) || !pDCRT) {
+                DndLog(L"LoadSvgFileDirect2D CreateDCRenderTarget failed hr=0x%08X", static_cast<unsigned>(hr));
+                break;
+            }
+
+            hr = pDCRT->QueryInterface(kIID_ID2D1DeviceContext5, reinterpret_cast<void**>(&pDC5));
+            if (FAILED(hr) || !pDC5) {
+                DndLog(L"LoadSvgFileDirect2D DCRT->ID2D1DeviceContext5 failed hr=0x%08X", static_cast<unsigned>(hr));
+                break;
+            }
+
+            HDC hScreenDC = GetDC(nullptr);
+            hMemDC = CreateCompatibleDC(hScreenDC);
+            if (hScreenDC) ReleaseDC(nullptr, hScreenDC);
+            if (!hMemDC) break;
+
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = desiredSize;
+            bmi.bmiHeader.biHeight = -desiredSize; // Top-down DIB
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            hDib = CreateDIBSection(hMemDC, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
+            if (!hDib || !pBits) break;
+
+            hOldBmp = SelectObject(hMemDC, hDib);
+            std::memset(pBits, 0, static_cast<size_t>(desiredSize) * static_cast<size_t>(desiredSize) * 4);
+
+            RECT rc{ 0, 0, desiredSize, desiredSize };
+            hr = pDCRT->BindDC(hMemDC, &rc);
+            if (FAILED(hr)) {
+                DndLog(L"LoadSvgFileDirect2D BindDC failed hr=0x%08X", static_cast<unsigned>(hr));
+                break;
+            }
+
+            if (RenderSvgDocumentToD2DDC5(pDC5, svgBytes, desiredSize, path)) {
+                GdiFlush();
+                if (hOldBmp) {
+                    SelectObject(hMemDC, hOldBmp);
+                    hOldBmp = nullptr;
+                }
+                Gdiplus::Bitmap gdipBmp(desiredSize, desiredSize, desiredSize * 4,
+                                        PixelFormat32bppPARGB, static_cast<BYTE*>(pBits));
+                if (gdipBmp.GetLastStatus() == Gdiplus::Ok) {
+                    gdipBmp.GetHICON(&hIcon);
+                } else {
+                    DndLog(L"LoadSvgFileDirect2D Gdiplus Bitmap status=%d path=%s",
+                           static_cast<int>(gdipBmp.GetLastStatus()), path.c_str());
+                }
+            }
+        } while (false);
+
+        if (hOldBmp && hMemDC) SelectObject(hMemDC, hOldBmp);
+        if (pDC5) pDC5->Release();
+        if (pDCRT) pDCRT->Release();
+        if (pD2DFactory) pD2DFactory->Release();
+        if (hDib) DeleteObject(hDib);
+        if (hMemDC) DeleteDC(hMemDC);
+    }
+    if (hIcon) return hIcon;
+
+    // Path 2 (Fallback): D3D11 WARP + ID2D1Factory1::CreateDevice -> ID2D1Device::CreateDeviceContext
+    {
+        typedef HRESULT (WINAPI* PFN_D3D11CreateDevice)(
+            void*, int, HMODULE, UINT, const int*, UINT, UINT, IUnknown**, int*, IUnknown**);
+        static HMODULE hD3D11 = nullptr;
+        static PFN_D3D11CreateDevice pD3D11CreateDevice = nullptr;
+        static bool d3d11Searched = false;
+        if (!d3d11Searched) {
+            d3d11Searched = true;
+            hD3D11 = LoadLibraryW(L"d3d11.dll");
+            if (hD3D11) {
+                LoadProc(hD3D11, "D3D11CreateDevice", pD3D11CreateDevice);
+            }
+        }
+        if (!pD3D11CreateDevice) return nullptr;
+
+        IUnknown* pD3DDevice = nullptr;
+        IUnknown* pDxgiDevice = nullptr;
+        IUnknown* pD2DFactory1 = nullptr;
+        IUnknown* pD2DDevice = nullptr;
+        IUnknown* pDCBase = nullptr;
+        IUnknown* pDC5 = nullptr;
+        IUnknown* pTargetBmp = nullptr;
+        IUnknown* pReadBmp = nullptr;
+
+        do {
+            static constexpr int kD3dDriverTypeWarp = 5;
+            static constexpr UINT kD3d11CreateDeviceBgraSupport = 0x20;
+            static constexpr UINT kD3d11SdkVersion = 7;
+
+            HRESULT hr = pD3D11CreateDevice(nullptr, kD3dDriverTypeWarp, nullptr,
+                                            kD3d11CreateDeviceBgraSupport, nullptr, 0,
+                                            kD3d11SdkVersion, &pD3DDevice, nullptr, nullptr);
+            if (FAILED(hr) || !pD3DDevice) {
+                DndLog(L"LoadSvgFileDirect2D D3D11CreateDevice(WARP) failed hr=0x%08X", static_cast<unsigned>(hr));
+                break;
+            }
+
+            hr = pD3DDevice->QueryInterface(kIID_IDXGIDevice, reinterpret_cast<void**>(&pDxgiDevice));
+            if (FAILED(hr) || !pDxgiDevice) break;
+
+            hr = pD2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, kIID_ID2D1Factory1, nullptr,
+                                    reinterpret_cast<void**>(&pD2DFactory1));
+            if (FAILED(hr) || !pD2DFactory1) break;
+
+            void** f1Vtbl = nullptr;
+            std::memcpy(&f1Vtbl, pD2DFactory1, sizeof(f1Vtbl));
+            if (!f1Vtbl) break;
+            using PFN_F1_CreateDevice = HRESULT (STDMETHODCALLTYPE*)(void*, IUnknown*, IUnknown**);
+            PFN_F1_CreateDevice pfnCreateDevice = nullptr;
+            std::memcpy(&pfnCreateDevice, &f1Vtbl[17], sizeof(pfnCreateDevice));
+            if (!pfnCreateDevice) break;
+
+            hr = pfnCreateDevice(pD2DFactory1, pDxgiDevice, &pD2DDevice);
+            if (FAILED(hr) || !pD2DDevice) break;
+
+            void** devVtbl = nullptr;
+            std::memcpy(&devVtbl, pD2DDevice, sizeof(devVtbl));
+            if (!devVtbl) break;
+            using PFN_Dev_CreateDeviceContext = HRESULT (STDMETHODCALLTYPE*)(void*, int, IUnknown**);
+            PFN_Dev_CreateDeviceContext pfnCreateDC = nullptr;
+            std::memcpy(&pfnCreateDC, &devVtbl[4], sizeof(pfnCreateDC));
+            if (!pfnCreateDC) break;
+
+            hr = pfnCreateDC(pD2DDevice, 0, &pDCBase);
+            if (FAILED(hr) || !pDCBase) break;
+
+            hr = pDCBase->QueryInterface(kIID_ID2D1DeviceContext5, reinterpret_cast<void**>(&pDC5));
+            if (FAILED(hr) || !pDC5) {
+                DndLog(L"LoadSvgFileDirect2D WARP->ID2D1DeviceContext5 failed hr=0x%08X", static_cast<unsigned>(hr));
+                break;
+            }
+
+            void** dcVtbl = nullptr;
+            std::memcpy(&dcVtbl, pDC5, sizeof(dcVtbl));
+            if (!dcVtbl) break;
+
+            struct BbD2D1BitmapProperties1 {
+                D2D1_PIXEL_FORMAT pixelFormat;
+                FLOAT dpiX;
+                FLOAT dpiY;
+                UINT32 bitmapOptions;
+                void* colorContext;
+            };
+            struct BbD2D1MappedRect {
+                UINT32 pitch;
+                BYTE* bits;
+            };
+
+            using PFN_DC_CreateBitmap = HRESULT (STDMETHODCALLTYPE*)(
+                void*, D2D1_SIZE_U, const void*, UINT32, const BbD2D1BitmapProperties1*, IUnknown**);
+            using PFN_DC_SetTarget = void (STDMETHODCALLTYPE*)(void*, IUnknown*);
+            using PFN_Bmp_CopyFromBitmap = HRESULT (STDMETHODCALLTYPE*)(
+                void*, const D2D1_POINT_2U*, IUnknown*, const D2D1_RECT_U*);
+            using PFN_Bmp1_Map = HRESULT (STDMETHODCALLTYPE*)(void*, UINT32, BbD2D1MappedRect*);
+            using PFN_Bmp1_Unmap = HRESULT (STDMETHODCALLTYPE*)(void*);
+
+            PFN_DC_CreateBitmap pfnCreateBitmap = nullptr;
+            PFN_DC_SetTarget pfnSetTarget = nullptr;
+            std::memcpy(&pfnCreateBitmap, &dcVtbl[57], sizeof(pfnCreateBitmap));
+            std::memcpy(&pfnSetTarget, &dcVtbl[74], sizeof(pfnSetTarget));
+            if (!pfnCreateBitmap || !pfnSetTarget) break;
+
+            BbD2D1BitmapProperties1 tgtProps{};
+            tgtProps.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            tgtProps.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+            tgtProps.dpiX = 96.0f;
+            tgtProps.dpiY = 96.0f;
+            tgtProps.bitmapOptions = 0x1; // D2D1_BITMAP_OPTIONS_TARGET
+
+            D2D1_SIZE_U bmpSz{ static_cast<UINT32>(desiredSize), static_cast<UINT32>(desiredSize) };
+            hr = pfnCreateBitmap(pDC5, bmpSz, nullptr, 0, &tgtProps, &pTargetBmp);
+            if (FAILED(hr) || !pTargetBmp) break;
+
+            pfnSetTarget(pDC5, pTargetBmp);
+            if (!RenderSvgDocumentToD2DDC5(pDC5, svgBytes, desiredSize, path)) {
+                pfnSetTarget(pDC5, nullptr);
+                break;
+            }
+            pfnSetTarget(pDC5, nullptr);
+
+            BbD2D1BitmapProperties1 readProps{};
+            readProps.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            readProps.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+            readProps.dpiX = 96.0f;
+            readProps.dpiY = 96.0f;
+            readProps.bitmapOptions = 0x6; // D2D1_BITMAP_OPTIONS_CANNOT_DRAW | D2D1_BITMAP_OPTIONS_CPU_READ
+
+            hr = pfnCreateBitmap(pDC5, bmpSz, nullptr, 0, &readProps, &pReadBmp);
+            if (FAILED(hr) || !pReadBmp) break;
+
+            void** bmpVtbl = nullptr;
+            std::memcpy(&bmpVtbl, pReadBmp, sizeof(bmpVtbl));
+            if (!bmpVtbl) break;
+
+            PFN_Bmp_CopyFromBitmap pfnCopyFromBitmap = nullptr;
+            PFN_Bmp1_Map pfnMap = nullptr;
+            PFN_Bmp1_Unmap pfnUnmap = nullptr;
+            std::memcpy(&pfnCopyFromBitmap, &bmpVtbl[8], sizeof(pfnCopyFromBitmap));
+            std::memcpy(&pfnMap, &bmpVtbl[14], sizeof(pfnMap));
+            std::memcpy(&pfnUnmap, &bmpVtbl[15], sizeof(pfnUnmap));
+            if (!pfnCopyFromBitmap || !pfnMap || !pfnUnmap) break;
+
+            hr = pfnCopyFromBitmap(pReadBmp, nullptr, pTargetBmp, nullptr);
+            if (FAILED(hr)) break;
+
+            BbD2D1MappedRect mapped{};
+            hr = pfnMap(pReadBmp, 1, &mapped); // D2D1_MAP_OPTIONS_READ
+            if (SUCCEEDED(hr) && mapped.bits) {
+                UINT stride = static_cast<UINT>(desiredSize) * 4;
+                std::vector<BYTE> pixels(stride * static_cast<UINT>(desiredSize), 0);
+                for (int y = 0; y < desiredSize; ++y) {
+                    std::memcpy(pixels.data() + static_cast<size_t>(y) * stride,
+                                mapped.bits + static_cast<size_t>(y) * mapped.pitch, stride);
+                }
+                pfnUnmap(pReadBmp);
+
+                Gdiplus::Bitmap gdipBmp(desiredSize, desiredSize, static_cast<INT>(stride),
+                                        PixelFormat32bppPARGB, pixels.data());
+                if (gdipBmp.GetLastStatus() == Gdiplus::Ok) {
+                    gdipBmp.GetHICON(&hIcon);
+                }
+            }
+        } while (false);
+
+        if (pReadBmp) pReadBmp->Release();
+        if (pTargetBmp) pTargetBmp->Release();
+        if (pDC5) pDC5->Release();
+        if (pDCBase) pDCBase->Release();
+        if (pD2DDevice) pD2DDevice->Release();
+        if (pD2DFactory1) pD2DFactory1->Release();
+        if (pDxgiDevice) pDxgiDevice->Release();
+        if (pD3DDevice) pD3DDevice->Release();
+    }
     return hIcon;
 }
 
@@ -2272,7 +2478,9 @@ static std::vector<std::wstring> SplitExecCommandTokens(const std::wstring& cmd)
         }
         if (cleaned.empty()) {
             if (base == L"env" || base == L"nohup" || base == L"setsid" ||
-                base == L"dbus-launch" || base == L"gtk-launch") {
+                base == L"dbus-launch" || base == L"gtk-launch" ||
+                base == L"pkexec" || base == L"sudo" || base == L"doas" ||
+                base == L"gksu" || base == L"gksudo" || base == L"kdesu" || base == L"kdesudo") {
                 continue;
             }
             if (base == L"sh" || base == L"bash" || base == L"dash" || base == L"zsh") {
@@ -2972,6 +3180,12 @@ static bool TryResolveWslFromArgs(const std::wstring& args, const std::wstring& 
     std::wstring appName = argTokens.empty() ? std::wstring() : TokenBasenameLower(argTokens[0]);
     std::wstring lnkLabel = DeriveLabelFromPath(lnkPath);
     std::wstring lnkLabelLow = ToLowerW(lnkLabel);
+    std::wstring dynamicSuffix = L" (" + ToLowerW(distro) + L")";
+    if (lnkLabelLow.size() > dynamicSuffix.size() &&
+        lnkLabelLow.rfind(dynamicSuffix) == lnkLabelLow.size() - dynamicSuffix.size()) {
+        lnkLabelLow.resize(lnkLabelLow.size() - dynamicSuffix.size());
+        while (!lnkLabelLow.empty() && lnkLabelLow.back() == L' ') lnkLabelLow.pop_back();
+    }
     if (appName.empty()) {
         appName = lnkLabelLow;
     }
@@ -3572,10 +3786,11 @@ static std::wstring DeriveLabelFromPath(const std::wstring& path) {
         }
     }
     static const std::vector<std::wstring> distroSuffixes = {
-        L" (archlinux)", L" (ubuntu)", L" (ubuntu-24.04)", L" (ubuntu-22.04)",
-        L" (ubuntu-20.04)", L" (debian)", L" (fedora)", L" (kali-linux)",
-        L" (manjaro)", L" (opensuse)", L" (opensuse-tumbleweed)", L" (opensuse-leap)",
-        L" (mint)", L" (alpine)"
+        L" (archlinux)", L" (arch)", L" (arcolinux)", L" (endeavouros)", L" (cachyos)",
+        L" (ubuntu)", L" (ubuntu-24.04)", L" (ubuntu-22.04)", L" (ubuntu-20.04)",
+        L" (debian)", L" (fedora)", L" (kali-linux)", L" (manjaro)",
+        L" (opensuse)", L" (opensuse-tumbleweed)", L" (opensuse-leap)",
+        L" (mint)", L" (alpine)", L" (nixos)"
     };
     for (const auto& suffix : distroSuffixes) {
         if (name.size() >= suffix.size() &&
