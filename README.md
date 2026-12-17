@@ -1,5 +1,9 @@
 # bbFrontPanel
 
+![License](https://img.shields.io/badge/License-GPLv3-blue.svg)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)
+![Development](https://img.shields.io/badge/Development-AI--Assisted-lightgrey.svg)
+
 **bbFrontPanel** (`bbFrontPanel.exe`) is a floating desktop launcher bar for **64-bit Windows**, modeled after the **Solaris CDE Front Panel** layout (Oracle *Using the Front Panel* guide). It integrates natively with **bbLean (Blackbox for Windows x64)** and seamlessly adapts to standard Windows when bbLean is not running.
 
 Written in **C++17** using **pure Win32 APIs** (`windows.h`, `shellapi.h`, `psapi.h`, `commdlg.h`) with no external frameworks or runtime dependencies.
