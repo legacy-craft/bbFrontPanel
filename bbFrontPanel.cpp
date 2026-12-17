@@ -25,10 +25,13 @@
 #define _UNICODE
 #endif
 #ifndef WINVER
-#define WINVER 0x0601
+#define WINVER 0x0A00
 #endif
 #ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0601
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x0A000004
 #endif
 
 #include <windows.h>
@@ -41,8 +44,25 @@
 #include <commdlg.h>
 #include <commctrl.h>
 #include <gdiplus.h>
+#include <wincodec.h>
+#include <d2d1.h>
+#if defined(__has_include)
+#if __has_include(<d2d1_1.h>)
+#include <d2d1_1.h>
+#endif
+#if __has_include(<d2d1_2.h>)
+#include <d2d1_2.h>
+#endif
+#if __has_include(<d2d1_3.h>)
+#include <d2d1_3.h>
+#endif
+#if __has_include(<d2d1svg.h>)
+#include <d2d1svg.h>
+#endif
+#endif
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstddef>
@@ -53,6 +73,7 @@
 #include <cwctype>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _MSC_VER
@@ -1801,6 +1822,303 @@ static std::wstring NormalizePath(const std::wstring& p) {
     return p;
 }
 
+static bool ExtractXmlAttrValueA(const std::string& tag, const char* attrName, std::string& outVal) {
+    size_t nameLen = std::strlen(attrName);
+    size_t pos = 0;
+    while (pos < tag.size()) {
+        // Find attrName preceded by whitespace
+        while (pos < tag.size() && !std::isspace(static_cast<unsigned char>(tag[pos]))) ++pos;
+        while (pos < tag.size() && std::isspace(static_cast<unsigned char>(tag[pos]))) ++pos;
+        if (pos + nameLen >= tag.size()) break;
+
+        bool match = true;
+        for (size_t k = 0; k < nameLen; ++k) {
+            if (std::tolower(static_cast<unsigned char>(tag[pos + k])) !=
+                std::tolower(static_cast<unsigned char>(attrName[k]))) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            size_t p = pos + nameLen;
+            while (p < tag.size() && std::isspace(static_cast<unsigned char>(tag[p]))) ++p;
+            if (p < tag.size() && tag[p] == '=') {
+                ++p;
+                while (p < tag.size() && std::isspace(static_cast<unsigned char>(tag[p]))) ++p;
+                if (p < tag.size() && (tag[p] == '"' || tag[p] == '\'')) {
+                    char q = tag[p++];
+                    size_t endQ = tag.find(q, p);
+                    if (endQ != std::string::npos) {
+                        outVal = tag.substr(p, endQ - p);
+                        return true;
+                    }
+                }
+            }
+        }
+        // Skip quoted attribute value if any so we don't match inside quotes
+        while (pos < tag.size() && !std::isspace(static_cast<unsigned char>(tag[pos]))) {
+            if (tag[pos] == '"' || tag[pos] == '\'') {
+                char q = tag[pos++];
+                while (pos < tag.size() && tag[pos] != q) ++pos;
+                if (pos < tag.size()) ++pos;
+            } else {
+                ++pos;
+            }
+        }
+    }
+    return false;
+}
+
+static bool ParseSvgLengthPxA(const std::string& raw, float& outPx) {
+    std::string s = TrimA(raw);
+    if (s.empty() || s.find('%') != std::string::npos) return false;
+    char* endPtr = nullptr;
+    double val = std::strtod(s.c_str(), &endPtr);
+    if (endPtr == s.c_str() || val <= 0.0) return false;
+    std::string unit = ToLowerA(TrimA(endPtr));
+    if (unit == "pt") val *= (96.0 / 72.0);
+    else if (unit == "in") val *= 96.0;
+    else if (unit == "cm") val *= (96.0 / 2.54);
+    else if (unit == "mm") val *= (96.0 / 25.4);
+    else if (!unit.empty() && unit != "px") return false;
+    outPx = static_cast<float>(val);
+    return true;
+}
+
+static void ParseSvgDimensionsA(const std::string& svgUtf8, float& outW, float& outH, bool& outHasExplicitSize) {
+    outW = 0.0f;
+    outH = 0.0f;
+    outHasExplicitSize = false;
+
+    std::string low;
+    low.resize(svgUtf8.size());
+    for (size_t i = 0; i < svgUtf8.size(); ++i) {
+        low[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(svgUtf8[i])));
+    }
+
+    size_t pos = 0;
+    while ((pos = low.find("<svg", pos)) != std::string::npos) {
+        size_t nextCh = pos + 4;
+        if (nextCh < low.size() &&
+            (std::isspace(static_cast<unsigned char>(low[nextCh])) || low[nextCh] == '>')) {
+            size_t tagEnd = svgUtf8.find('>', nextCh);
+            if (tagEnd == std::string::npos) return;
+            std::string tag = svgUtf8.substr(pos, tagEnd - pos + 1);
+
+            float w = 0.0f, h = 0.0f;
+            bool hasW = false, hasH = false;
+            std::string wStr, hStr, vbStr;
+            if (ExtractXmlAttrValueA(tag, "width", wStr)) hasW = ParseSvgLengthPxA(wStr, w);
+            if (ExtractXmlAttrValueA(tag, "height", hStr)) hasH = ParseSvgLengthPxA(hStr, h);
+
+            float vbW = 0.0f, vbH = 0.0f;
+            bool hasVb = false;
+            if (ExtractXmlAttrValueA(tag, "viewbox", vbStr)) {
+                for (char& c : vbStr) {
+                    if (c == ',') c = ' ';
+                }
+                std::istringstream vss(vbStr);
+                double vx = 0, vy = 0, vw = 0, vh = 0;
+                if ((vss >> vx >> vy >> vw >> vh) && vw > 0.0 && vh > 0.0) {
+                    vbW = static_cast<float>(vw);
+                    vbH = static_cast<float>(vh);
+                    hasVb = true;
+                }
+            }
+
+            if (hasW && hasH) {
+                outW = w;
+                outH = h;
+                outHasExplicitSize = true;
+            } else if (hasW && !hasH) {
+                outW = w;
+                outH = hasVb ? (w * vbH / vbW) : w;
+                outHasExplicitSize = true;
+            } else if (!hasW && hasH) {
+                outH = h;
+                outW = hasVb ? (h * vbW / vbH) : h;
+                outHasExplicitSize = true;
+            }
+            return;
+        }
+        pos += 4;
+    }
+}
+
+static HICON LoadSvgFileDirect2D(const std::wstring& path, int desiredSize) {
+    if (path.empty() || desiredSize <= 0) return nullptr;
+
+    std::string svgBytes;
+    if (!ReadFileBytes(path, svgBytes) || svgBytes.empty()) return nullptr;
+    if (svgBytes.size() >= 2 &&
+        static_cast<unsigned char>(svgBytes[0]) == 0x1F &&
+        static_cast<unsigned char>(svgBytes[1]) == 0x8B) {
+        return nullptr; // Skip gzipped .svgz
+    }
+
+    typedef HRESULT (WINAPI* PFN_D2D1CreateFactory)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**);
+    static HMODULE hD2D1 = nullptr;
+    static PFN_D2D1CreateFactory pD2D1CreateFactory = nullptr;
+    static bool d2dSearched = false;
+    if (!d2dSearched) {
+        d2dSearched = true;
+        hD2D1 = LoadLibraryW(L"d2d1.dll");
+        if (hD2D1) {
+            LoadProc(hD2D1, "D2D1CreateFactory", pD2D1CreateFactory);
+        }
+    }
+    if (!pD2D1CreateFactory) return nullptr;
+
+    static const GUID kIID_ID2D1Factory =
+        { 0x06152247, 0x6f50, 0x465a, { 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07 } };
+    static const GUID kIID_ID2D1DeviceContext5 =
+        { 0x7836d248, 0x68cc, 0x4df6, { 0xb9, 0xe8, 0xde, 0x99, 0x1b, 0xf6, 0x2e, 0xb7 } };
+    static const GUID kCLSID_WICImagingFactory =
+        { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
+    static const GUID kIID_IWICImagingFactory =
+        { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
+    static const GUID kGUID_WICPixelFormat32bppPBGRA =
+        { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f } };
+
+    IWICImagingFactory* pWicFactory = nullptr;
+    HRESULT hr = CoCreateInstance(kCLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  kIID_IWICImagingFactory, reinterpret_cast<void**>(&pWicFactory));
+    if (FAILED(hr) || !pWicFactory) {
+        DndLog(L"LoadSvgFileDirect2D WIC CoCreateInstance failed hr=0x%08X", static_cast<unsigned>(hr));
+        return nullptr;
+    }
+
+#if defined(__ID2D1DeviceContext5_INTERFACE_DEFINED__) && defined(__ID2D1SvgDocument_INTERFACE_DEFINED__)
+    using BbD2D1SvgDocument = ID2D1SvgDocument;
+    using BbD2D1DeviceContext5 = ID2D1DeviceContext5;
+#elif defined(__ID2D1DeviceContext4_INTERFACE_DEFINED__)
+    struct BbD2D1SvgDocument : public IUnknown {
+    };
+    struct BbD2D1DeviceContext5 : public ID2D1DeviceContext4 {
+        virtual HRESULT STDMETHODCALLTYPE CreateSvgDocument(
+            IStream* inputXmlStream,
+            D2D1_SIZE_F viewportSize,
+            BbD2D1SvgDocument** svgDocument) = 0;
+        virtual void STDMETHODCALLTYPE DrawSvgDocument(
+            BbD2D1SvgDocument* svgDocument) = 0;
+    };
+#endif
+
+#if defined(__ID2D1DeviceContext4_INTERFACE_DEFINED__) || (defined(__ID2D1DeviceContext5_INTERFACE_DEFINED__) && defined(__ID2D1SvgDocument_INTERFACE_DEFINED__))
+    IWICBitmap* pWicBmp = nullptr;
+    ID2D1Factory* pD2DFactory = nullptr;
+    ID2D1RenderTarget* pRT = nullptr;
+    BbD2D1DeviceContext5* pDC5 = nullptr;
+    IStream* pStream = nullptr;
+    BbD2D1SvgDocument* pSvgDoc = nullptr;
+    HICON hIcon = nullptr;
+
+    do {
+        hr = pWicFactory->CreateBitmap(static_cast<UINT>(desiredSize), static_cast<UINT>(desiredSize),
+                                       kGUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &pWicBmp);
+        if (FAILED(hr) || !pWicBmp) break;
+
+        hr = pD2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, kIID_ID2D1Factory, nullptr,
+                                 reinterpret_cast<void**>(&pD2DFactory));
+        if (FAILED(hr) || !pD2DFactory) break;
+
+        D2D1_RENDER_TARGET_PROPERTIES rtProps{};
+        rtProps.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
+        rtProps.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        rtProps.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+        rtProps.dpiX = 96.0f;
+        rtProps.dpiY = 96.0f;
+        rtProps.usage = D2D1_RENDER_TARGET_USAGE_NONE;
+        rtProps.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
+
+        hr = pD2DFactory->CreateWicBitmapRenderTarget(pWicBmp, &rtProps, &pRT);
+        if (FAILED(hr) || !pRT) break;
+
+        hr = pRT->QueryInterface(kIID_ID2D1DeviceContext5, reinterpret_cast<void**>(&pDC5));
+        if (FAILED(hr) || !pDC5) {
+            DndLog(L"LoadSvgFileDirect2D ID2D1DeviceContext5 unavailable hr=0x%08X", static_cast<unsigned>(hr));
+            break;
+        }
+
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, svgBytes.size());
+        if (!hMem) break;
+        void* pMem = GlobalLock(hMem);
+        if (!pMem) {
+            GlobalFree(hMem);
+            break;
+        }
+        std::memcpy(pMem, svgBytes.data(), svgBytes.size());
+        GlobalUnlock(hMem);
+
+        hr = CreateStreamOnHGlobal(hMem, TRUE, &pStream);
+        if (FAILED(hr) || !pStream) {
+            GlobalFree(hMem);
+            break;
+        }
+
+        float svgW = 0.0f, svgH = 0.0f;
+        bool hasExplicitSize = false;
+        ParseSvgDimensionsA(svgBytes, svgW, svgH, hasExplicitSize);
+
+        float vpW = hasExplicitSize ? svgW : static_cast<float>(desiredSize);
+        float vpH = hasExplicitSize ? svgH : static_cast<float>(desiredSize);
+
+        hr = pDC5->CreateSvgDocument(pStream, D2D1_SIZE_F{ vpW, vpH }, &pSvgDoc);
+        if (FAILED(hr) || !pSvgDoc) {
+            DndLog(L"LoadSvgFileDirect2D CreateSvgDocument failed hr=0x%08X path=%s",
+                   static_cast<unsigned>(hr), path.c_str());
+            break;
+        }
+
+        pDC5->BeginDraw();
+        D2D1_COLOR_F clearCol{ 0.0f, 0.0f, 0.0f, 0.0f };
+        pDC5->Clear(&clearCol);
+        if (hasExplicitSize && svgW > 0.0f && svgH > 0.0f) {
+            float sx = static_cast<float>(desiredSize) / svgW;
+            float sy = static_cast<float>(desiredSize) / svgH;
+            float sc = (std::min)(sx, sy);
+            float dx = (static_cast<float>(desiredSize) - svgW * sc) * 0.5f;
+            float dy = (static_cast<float>(desiredSize) - svgH * sc) * 0.5f;
+            D2D1_MATRIX_3X2_F xf = { sc, 0.0f, 0.0f, sc, dx, dy };
+            pDC5->SetTransform(&xf);
+        }
+        pDC5->DrawSvgDocument(pSvgDoc);
+        hr = pDC5->EndDraw(nullptr, nullptr);
+        if (FAILED(hr)) {
+            DndLog(L"LoadSvgFileDirect2D EndDraw failed hr=0x%08X path=%s",
+                   static_cast<unsigned>(hr), path.c_str());
+            break;
+        }
+
+        UINT stride = static_cast<UINT>(desiredSize) * 4;
+        std::vector<BYTE> pixels(stride * static_cast<UINT>(desiredSize), 0);
+        hr = pWicBmp->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data());
+        if (SUCCEEDED(hr)) {
+            Gdiplus::Bitmap gdipBmp(desiredSize, desiredSize, static_cast<INT>(stride),
+                                    PixelFormat32bppPARGB, pixels.data());
+            if (gdipBmp.GetLastStatus() == Gdiplus::Ok) {
+                gdipBmp.GetHICON(&hIcon);
+            }
+        }
+    } while (false);
+
+    if (pSvgDoc) pSvgDoc->Release();
+    if (pStream) pStream->Release();
+    if (pDC5) pDC5->Release();
+    if (pRT) pRT->Release();
+    if (pD2DFactory) pD2DFactory->Release();
+    if (pWicBmp) pWicBmp->Release();
+    pWicFactory->Release();
+    return hIcon;
+#else
+    (void)kIID_ID2D1Factory;
+    (void)kIID_ID2D1DeviceContext5;
+    (void)kGUID_WICPixelFormat32bppPBGRA;
+    pWicFactory->Release();
+    return nullptr;
+#endif
+}
+
 static HICON LoadImageFileGdiplus(const std::wstring& path, int desiredSize) {
     if (path.empty()) return nullptr;
     Gdiplus::Bitmap* bitmap = Gdiplus::Bitmap::FromFile(path.c_str());
@@ -1831,7 +2149,9 @@ struct DesktopEntryInfo {
     std::wstring name;
     std::wstring exec;
     std::wstring icon;
+    std::wstring type;
     bool terminal = false;
+    bool noDisplay = false;
 };
 
 static std::wstring DeriveLabelFromPath(const std::wstring& path);
@@ -1847,7 +2167,434 @@ static std::wstring GetWslUncRoot(const std::wstring& path, const std::wstring& 
     return L"\\\\wsl.localhost\\" + distro;
 }
 
-static bool FindWslDesktopForBinary(const std::wstring& uncRoot, const std::wstring& binName, DesktopEntryInfo& dei) {
+static HICON LoadIconByFileOrGdiplus(const std::wstring& filePath, int desiredSize) {
+    if (filePath.empty()) return nullptr;
+    DWORD attrs = GetFileAttributesW(filePath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return nullptr;
+
+    std::wstring low = ToLowerW(filePath);
+    if (low.size() >= 4 && low.rfind(L".ico") == low.size() - 4) {
+        HICON hIc = static_cast<HICON>(LoadImageW(nullptr, filePath.c_str(), IMAGE_ICON,
+                                                  desiredSize, desiredSize, LR_LOADFROMFILE));
+        if (hIc) return hIc;
+    }
+    if (low.size() >= 4 && low.rfind(L".svg") == low.size() - 4) {
+        return LoadSvgFileDirect2D(filePath, desiredSize);
+    }
+    return LoadImageFileGdiplus(filePath, desiredSize);
+}
+
+struct WslIconDirEntry {
+    std::wstring relDir;
+    int size = 48;
+    int minSize = 48;
+    int maxSize = 48;
+    bool scalable = false;
+    int contextRank = 5;
+};
+
+struct WslParsedTheme {
+    std::wstring name;
+    std::vector<std::wstring> inherits;
+    std::vector<WslIconDirEntry> dirs;
+};
+
+struct WslCachedDesktop {
+    std::wstring filePath;
+    std::wstring fileStemLower;
+    DesktopEntryInfo info;
+    std::wstring execLower;
+    std::vector<std::wstring> execTokens;
+    std::wstring nameLower;
+};
+
+struct WslDistroCache {
+    bool initialized = false;
+    std::vector<std::wstring> themeRoots;
+    std::vector<std::wstring> themeOrder;
+    std::unordered_map<std::wstring, WslParsedTheme> themes;
+    std::vector<WslCachedDesktop> desktops;
+};
+
+static std::vector<std::wstring> SplitExecCommandTokens(const std::wstring& cmd) {
+    std::vector<std::wstring> raw;
+    size_t i = 0;
+    while (i < cmd.size()) {
+        while (i < cmd.size() && std::iswspace(cmd[i])) ++i;
+        if (i >= cmd.size()) break;
+        std::wstring tok;
+        while (i < cmd.size() && !std::iswspace(cmd[i])) {
+            if (cmd[i] == L'"' || cmd[i] == L'\'') {
+                wchar_t q = cmd[i++];
+                while (i < cmd.size() && cmd[i] != q) {
+                    if (q == L'"' && cmd[i] == L'\\' && i + 1 < cmd.size()) ++i;
+                    tok.push_back(cmd[i++]);
+                }
+                if (i < cmd.size()) ++i;
+            } else {
+                if (cmd[i] == L'\\' && i + 1 < cmd.size()) ++i;
+                tok.push_back(cmd[i++]);
+            }
+        }
+        if (!tok.empty()) raw.push_back(tok);
+    }
+
+    std::vector<std::wstring> cleaned;
+    bool skipNextShC = false;
+    for (size_t k = 0; k < raw.size(); ++k) {
+        std::wstring low = ToLowerW(raw[k]);
+        size_t sl = low.find_last_of(L"/\\");
+        std::wstring base = (sl == std::wstring::npos) ? low : low.substr(sl + 1);
+
+        if (skipNextShC) {
+            skipNextShC = false;
+            std::vector<std::wstring> inner = SplitExecCommandTokens(raw[k]);
+            cleaned.insert(cleaned.end(), inner.begin(), inner.end());
+            continue;
+        }
+
+        // Skip env variable assignments like LIBGL_ALWAYS_SOFTWARE=1
+        if (base.find(L'=') != std::wstring::npos && cleaned.empty()) {
+            continue;
+        }
+        if (cleaned.empty()) {
+            if (base == L"env" || base == L"nohup" || base == L"setsid" ||
+                base == L"dbus-launch" || base == L"gtk-launch") {
+                continue;
+            }
+            if (base == L"sh" || base == L"bash" || base == L"dash" || base == L"zsh") {
+                if (k + 1 < raw.size() && (raw[k + 1] == L"-c" || raw[k + 1] == L"-lc")) {
+                    ++k;
+                    skipNextShC = true;
+                }
+                continue;
+            }
+            if (base == L"python" || base == L"python2" || base == L"python3" ||
+                base == L"perl" || base == L"ruby") {
+                // Keep interpreter if nothing follows, otherwise prefer the script arg after it
+                if (k + 1 < raw.size()) continue;
+            }
+        }
+        cleaned.push_back(low);
+    }
+    return cleaned;
+}
+
+static std::wstring TokenBasenameLower(const std::wstring& tok) {
+    size_t sl = tok.find_last_of(L"/\\");
+    return (sl == std::wstring::npos) ? tok : tok.substr(sl + 1);
+}
+
+static std::vector<std::wstring> EnumerateWslHomeDirs(const std::wstring& uncRoot) {
+    std::vector<std::wstring> homes;
+    std::wstring homeSearch = uncRoot + L"\\home\\*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW(homeSearch.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                std::wstring name = fd.cFileName;
+                if (name != L"." && name != L".." && ToLowerW(name) != L"lost+found") {
+                    homes.push_back(uncRoot + L"\\home\\" + name);
+                }
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+    std::wstring rootHome = uncRoot + L"\\root";
+    DWORD ra = GetFileAttributesW(rootHome.c_str());
+    if (ra != INVALID_FILE_ATTRIBUTES && (ra & FILE_ATTRIBUTE_DIRECTORY)) {
+        homes.push_back(rootHome);
+    }
+    return homes;
+}
+
+static std::wstring ReadGtkIconThemeFromIniOrRc(const std::wstring& filePath) {
+    std::string content;
+    if (!ReadFileBytes(filePath, content)) return L"";
+    std::istringstream iss(content);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string clean = TrimA(line);
+        if (clean.empty() || clean[0] == '#' || clean[0] == ';') continue;
+        size_t eq = clean.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = ToLowerA(TrimA(clean.substr(0, eq)));
+        if (key == "gtk-icon-theme-name") {
+            std::string val = TrimA(clean.substr(eq + 1));
+            while (!val.empty() && (val.front() == '"' || val.front() == '\'')) val.erase(val.begin());
+            while (!val.empty() && (val.back() == '"' || val.back() == '\'')) val.pop_back();
+            return Utf8OrAnsiToWide(TrimA(val));
+        }
+    }
+    return L"";
+}
+
+static int ContextRankFromStrA(const std::string& ctxLower) {
+    if (ctxLower == "applications") return 0;
+    if (ctxLower == "actions") return 1;
+    if (ctxLower == "categories") return 2;
+    if (ctxLower == "places") return 3;
+    if (ctxLower == "devices") return 4;
+    if (ctxLower == "status") return 5;
+    if (ctxLower == "mimetypes") return 6;
+    if (ctxLower == "animations" || ctxLower == "stock") return 8;
+    return 5;
+}
+
+static bool ParseWslIconThemeIndex(const std::wstring& themeDir, const std::wstring& themeName, WslParsedTheme& out) {
+    std::string content;
+    if (!ReadFileBytes(themeDir + L"\\index.theme", content)) return false;
+
+    out = WslParsedTheme{};
+    out.name = themeName;
+
+    std::vector<std::string> rawDirs;
+    std::unordered_map<std::string, WslIconDirEntry> dirMeta;
+    std::string currentSec;
+
+    std::istringstream iss(content);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string clean = TrimA(line);
+        if (clean.empty() || clean[0] == '#' || clean[0] == ';') continue;
+        if (clean.front() == '[' && clean.back() == ']') {
+            currentSec = clean.substr(1, clean.size() - 2);
+            continue;
+        }
+        size_t eq = clean.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = ToLowerA(TrimA(clean.substr(0, eq)));
+        std::string val = TrimA(clean.substr(eq + 1));
+
+        if (ToLowerA(currentSec) == "icon theme") {
+            if (key == "inherits") {
+                std::stringstream ss(val);
+                std::string item;
+                while (std::getline(ss, item, ',')) {
+                    std::wstring t = Utf8OrAnsiToWide(TrimA(item));
+                    if (!t.empty()) out.inherits.push_back(t);
+                }
+            } else if (key == "directories" || key == "scaleddirectories") {
+                std::stringstream ss(val);
+                std::string item;
+                while (std::getline(ss, item, ',')) {
+                    std::string d = TrimA(item);
+                    if (!d.empty()) rawDirs.push_back(d);
+                }
+            }
+        } else if (!currentSec.empty()) {
+            WslIconDirEntry& e = dirMeta[currentSec];
+            if (e.relDir.empty()) {
+                std::wstring wd = Utf8OrAnsiToWide(currentSec);
+                for (wchar_t& ch : wd) {
+                    if (ch == L'/') ch = L'\\';
+                }
+                e.relDir = wd;
+            }
+            if (key == "size") {
+                int sz = std::atoi(val.c_str());
+                if (sz > 0) {
+                    e.size = sz;
+                    if (e.minSize == 48) e.minSize = sz;
+                    if (e.maxSize == 48) e.maxSize = sz;
+                }
+            } else if (key == "minsize") {
+                int m = std::atoi(val.c_str());
+                if (m > 0) e.minSize = m;
+            } else if (key == "maxsize") {
+                int m = std::atoi(val.c_str());
+                if (m > 0) e.maxSize = m;
+            } else if (key == "type") {
+                if (ToLowerA(val) == "scalable") e.scalable = true;
+            } else if (key == "context") {
+                e.contextRank = ContextRankFromStrA(ToLowerA(val));
+            }
+        }
+    }
+
+    for (const auto& d : rawDirs) {
+        auto it = dirMeta.find(d);
+        if (it != dirMeta.end()) {
+            if (it->second.contextRank >= 8) continue; // Skip animations/stock
+            out.dirs.push_back(it->second);
+        } else {
+            WslIconDirEntry e{};
+            std::wstring wd = Utf8OrAnsiToWide(d);
+            for (wchar_t& ch : wd) {
+                if (ch == L'/') ch = L'\\';
+            }
+            e.relDir = wd;
+            if (ToLowerA(d).find("scalable") != std::string::npos) e.scalable = true;
+            out.dirs.push_back(e);
+        }
+    }
+    return true;
+}
+
+static void CollectDesktopFilesInDir(const std::wstring& dirPath, int depth, std::vector<WslCachedDesktop>& out) {
+    DWORD da = GetFileAttributesW(dirPath.c_str());
+    if (da == INVALID_FILE_ATTRIBUTES || !(da & FILE_ATTRIBUTE_DIRECTORY)) return;
+
+    std::wstring search = dirPath + L"\\*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW(search.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+
+    do {
+        std::wstring fname = fd.cFileName;
+        if (fname == L"." || fname == L"..") continue;
+        std::wstring fullPath = dirPath + L"\\" + fname;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (depth < 1) {
+                CollectDesktopFilesInDir(fullPath, depth + 1, out);
+            }
+            continue;
+        }
+        std::wstring lowName = ToLowerW(fname);
+        if (lowName.size() <= 8 || lowName.rfind(L".desktop") != lowName.size() - 8) continue;
+
+        DesktopEntryInfo dei{};
+        if (!ParseWslDesktopFile(fullPath, dei)) continue;
+        if (!dei.type.empty() && ToLowerW(dei.type) != L"application") continue;
+        if (dei.exec.empty() && dei.icon.empty()) continue;
+
+        WslCachedDesktop cd{};
+        cd.filePath = fullPath;
+        cd.fileStemLower = lowName.substr(0, lowName.size() - 8);
+        cd.info = std::move(dei);
+        cd.execLower = ToLowerW(cd.info.exec);
+        cd.execTokens = SplitExecCommandTokens(cd.info.exec);
+        cd.nameLower = ToLowerW(cd.info.name);
+        out.push_back(std::move(cd));
+    } while (FindNextFileW(hFind, &fd));
+
+    FindClose(hFind);
+}
+
+static const WslDistroCache& GetWslDistroCache(const std::wstring& uncRoot) {
+    static std::unordered_map<std::wstring, WslDistroCache> g_wslCaches;
+    std::wstring key = ToLowerW(uncRoot);
+    auto it = g_wslCaches.find(key);
+    if (it != g_wslCaches.end() && it->second.initialized) {
+        return it->second;
+    }
+
+    WslDistroCache& cache = g_wslCaches[key];
+    cache.initialized = true;
+
+    std::vector<std::wstring> homes = EnumerateWslHomeDirs(uncRoot);
+    for (const auto& h : homes) {
+        std::wstring iconsLocal = h + L"\\.local\\share\\icons";
+        DWORD a1 = GetFileAttributesW(iconsLocal.c_str());
+        if (a1 != INVALID_FILE_ATTRIBUTES && (a1 & FILE_ATTRIBUTE_DIRECTORY)) {
+            cache.themeRoots.push_back(iconsLocal);
+        }
+        std::wstring iconsDot = h + L"\\.icons";
+        DWORD a2 = GetFileAttributesW(iconsDot.c_str());
+        if (a2 != INVALID_FILE_ATTRIBUTES && (a2 & FILE_ATTRIBUTE_DIRECTORY)) {
+            cache.themeRoots.push_back(iconsDot);
+        }
+    }
+    cache.themeRoots.push_back(uncRoot + L"\\usr\\local\\share\\icons");
+    cache.themeRoots.push_back(uncRoot + L"\\usr\\share\\icons");
+
+    // 1. Discover active GTK/MATE icon theme
+    std::vector<std::wstring> seedThemes;
+    auto pushUniqueSeed = [&](const std::wstring& name) {
+        if (name.empty()) return;
+        std::wstring low = ToLowerW(name);
+        for (const auto& ex : seedThemes) {
+            if (ToLowerW(ex) == low) return;
+        }
+        seedThemes.push_back(name);
+    };
+
+    for (const auto& h : homes) {
+        pushUniqueSeed(ReadGtkIconThemeFromIniOrRc(h + L"\\.config\\gtk-3.0\\settings.ini"));
+        pushUniqueSeed(ReadGtkIconThemeFromIniOrRc(h + L"\\.config\\gtk-4.0\\settings.ini"));
+        pushUniqueSeed(ReadGtkIconThemeFromIniOrRc(h + L"\\.gtkrc-2.0"));
+    }
+    pushUniqueSeed(ReadGtkIconThemeFromIniOrRc(uncRoot + L"\\etc\\gtk-3.0\\settings.ini"));
+    pushUniqueSeed(ReadGtkIconThemeFromIniOrRc(uncRoot + L"\\etc\\gtk-2.0\\gtkrc"));
+
+    static const wchar_t* kDefaultThemes[] = {
+        L"mate", L"Mint-Y", L"Yaru", L"Papirus", L"breeze", L"Adwaita", L"gnome", L"hicolor"
+    };
+    for (const wchar_t* dt : kDefaultThemes) {
+        pushUniqueSeed(dt);
+    }
+
+    // 2. BFS expand Inherits= from index.theme
+    std::vector<std::wstring> queue = seedThemes;
+    for (size_t qi = 0; qi < queue.size(); ++qi) {
+        std::wstring tName = queue[qi];
+        std::wstring tLow = ToLowerW(tName);
+        if (cache.themes.find(tLow) != cache.themes.end()) continue;
+
+        bool loadedAny = false;
+        WslParsedTheme merged{};
+        merged.name = tName;
+
+        for (const auto& root : cache.themeRoots) {
+            std::wstring dir = root + L"\\" + tName;
+            DWORD da = GetFileAttributesW(dir.c_str());
+            if (da == INVALID_FILE_ATTRIBUTES || !(da & FILE_ATTRIBUTE_DIRECTORY)) {
+                // Case-insensitive directory lookup inside theme root for exact case on WSL Plan9
+                WIN32_FIND_DATAW fd{};
+                HANDLE hF = FindFirstFileW((root + L"\\*").c_str(), &fd);
+                if (hF != INVALID_HANDLE_VALUE) {
+                    do {
+                        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && ToLowerW(fd.cFileName) == tLow) {
+                            dir = root + L"\\" + fd.cFileName;
+                            merged.name = fd.cFileName;
+                            da = fd.dwFileAttributes;
+                            break;
+                        }
+                    } while (FindNextFileW(hF, &fd));
+                    FindClose(hF);
+                }
+            }
+            if (da != INVALID_FILE_ATTRIBUTES && (da & FILE_ATTRIBUTE_DIRECTORY)) {
+                WslParsedTheme parsed{};
+                if (ParseWslIconThemeIndex(dir, merged.name, parsed)) {
+                    loadedAny = true;
+                    for (const auto& inh : parsed.inherits) merged.inherits.push_back(inh);
+                    for (const auto& d : parsed.dirs) merged.dirs.push_back(d);
+                }
+            }
+        }
+
+        if (loadedAny) {
+            cache.themes[tLow] = merged;
+            cache.themeOrder.push_back(tLow);
+            for (const auto& inh : merged.inherits) {
+                std::wstring il = ToLowerW(inh);
+                if (cache.themes.find(il) == cache.themes.end()) {
+                    queue.push_back(inh);
+                }
+            }
+        }
+    }
+
+    // 3. Cache .desktop entries from system and user application directories
+    for (const auto& h : homes) {
+        CollectDesktopFilesInDir(h + L"\\.local\\share\\applications", 0, cache.desktops);
+    }
+    CollectDesktopFilesInDir(uncRoot + L"\\usr\\local\\share\\applications", 0, cache.desktops);
+    CollectDesktopFilesInDir(uncRoot + L"\\var\\lib\\flatpak\\exports\\share\\applications", 0, cache.desktops);
+    CollectDesktopFilesInDir(uncRoot + L"\\usr\\share\\applications", 0, cache.desktops);
+
+    DndLog(L"WslDistroCache root=%s themes=%u desktops=%u",
+           uncRoot.c_str(),
+           static_cast<unsigned>(cache.themeOrder.size()),
+           static_cast<unsigned>(cache.desktops.size()));
+    return cache;
+}
+
+static bool FindWslDesktopForBinary(const std::wstring& uncRoot, const std::wstring& binName,
+                                    DesktopEntryInfo& dei, const std::wstring& fullLinuxPath = L"") {
     static const std::vector<std::wstring> appDirs = {
         L"\\usr\\share\\applications\\",
         L"\\usr\\local\\share\\applications\\"
@@ -1858,18 +2605,146 @@ static bool FindWslDesktopForBinary(const std::wstring& uncRoot, const std::wstr
             return true;
         }
     }
+
+    const WslDistroCache& cache = GetWslDistroCache(uncRoot);
+    std::wstring binLow = ToLowerW(binName);
+    std::wstring fullLow = ToLowerW(fullLinuxPath);
+    int bestScore = 0;
+    const WslCachedDesktop* best = nullptr;
+
+    for (const auto& cd : cache.desktops) {
+        int score = 0;
+        if (cd.fileStemLower == binLow) {
+            score = 100;
+        } else if (!fullLow.empty() && !cd.execTokens.empty() && cd.execTokens[0] == fullLow) {
+            score = 95;
+        } else if (!cd.execTokens.empty() && TokenBasenameLower(cd.execTokens[0]) == binLow) {
+            score = (cd.execTokens.size() == 1) ? 90 : 75;
+        } else {
+            for (const auto& tok : cd.execTokens) {
+                if (TokenBasenameLower(tok) == binLow) {
+                    score = 55;
+                    break;
+                }
+            }
+            if (score == 0 && (cd.fileStemLower.rfind(binLow + L"-", 0) == 0 ||
+                               (cd.fileStemLower.size() > binLow.size() + 1 &&
+                                cd.fileStemLower.rfind(L"." + binLow) == cd.fileStemLower.size() - binLow.size() - 1))) {
+                score = 40;
+            }
+        }
+        if (score > 0 && !cd.info.noDisplay) score += 10;
+        if (score > bestScore) {
+            bestScore = score;
+            best = &cd;
+        }
+    }
+
+    if (best) {
+        dei = best->info;
+        return true;
+    }
     return false;
 }
 
-static HICON LoadIconByFileOrGdiplus(const std::wstring& filePath, int desiredSize) {
-    if (filePath.empty()) return nullptr;
-    std::wstring low = ToLowerW(filePath);
-    if (low.size() >= 4 && low.rfind(L".ico") == low.size() - 4) {
-        HICON hIc = static_cast<HICON>(LoadImageW(nullptr, filePath.c_str(), IMAGE_ICON,
-                                                  desiredSize, desiredSize, LR_LOADFROMFILE));
-        if (hIc) return hIc;
+static HICON ResolveWslIconFromDesktopInfo(const std::wstring& uncRoot, const DesktopEntryInfo& dei, int desiredSize) {
+    if (dei.icon.empty()) return nullptr;
+
+    std::wstring iconSpec = dei.icon;
+    if (iconSpec[0] == L'/') {
+        std::wstring winUnc = uncRoot;
+        for (wchar_t ch : iconSpec) winUnc.push_back(ch == L'/' ? L'\\' : ch);
+        if (HICON hIc = LoadIconByFileOrGdiplus(winUnc, desiredSize)) return hIc;
+        if (HICON hIc = LoadIconByFileOrGdiplus(winUnc + L".png", desiredSize)) return hIc;
+        if (HICON hIc = LoadIconByFileOrGdiplus(winUnc + L".ico", desiredSize)) return hIc;
+        if (HICON hIc = LoadIconByFileOrGdiplus(winUnc + L".svg", desiredSize)) return hIc;
+        return nullptr;
     }
-    return LoadImageFileGdiplus(filePath, desiredSize);
+
+    std::wstring iconBase = iconSpec;
+    std::wstring iconLow = ToLowerW(iconSpec);
+    static const wchar_t* kStripExts[] = { L".png", L".svg", L".ico", L".xpm", L".bmp", L".jpg" };
+    for (const wchar_t* ext : kStripExts) {
+        size_t el = wcslen(ext);
+        if (iconLow.size() > el && iconLow.rfind(ext) == iconLow.size() - el) {
+            iconBase = iconSpec.substr(0, iconSpec.size() - el);
+            break;
+        }
+    }
+
+    const WslDistroCache& cache = GetWslDistroCache(uncRoot);
+    static const wchar_t* kRasterExts[] = { L".png", L".ico", L".bmp", L".jpg" };
+
+    // Follow active GTK/MATE icon theme -> Inherits chain -> hicolor
+    for (const std::wstring& themeKey : cache.themeOrder) {
+        auto it = cache.themes.find(themeKey);
+        if (it == cache.themes.end()) continue;
+        const WslParsedTheme& th = it->second;
+
+        std::vector<const WslIconDirEntry*> sortedDirs;
+        sortedDirs.reserve(th.dirs.size());
+        for (const auto& d : th.dirs) sortedDirs.push_back(&d);
+
+        std::stable_sort(sortedDirs.begin(), sortedDirs.end(),
+            [desiredSize](const WslIconDirEntry* a, const WslIconDirEntry* b) {
+                auto rankDir = [desiredSize](const WslIconDirEntry* d) -> int {
+                    if (d->scalable) return 100000 + d->contextRank * 100;
+                    int diff = d->size - desiredSize;
+                    int distScore = (diff >= 0) ? (diff * 10) : ((-diff) * 25 + 500);
+                    return distScore + d->contextRank * 50;
+                };
+                return rankDir(a) < rankDir(b);
+            });
+
+        // Pass 1 within this theme: raster images (PNG/ICO/BMP/JPG)
+        for (const WslIconDirEntry* d : sortedDirs) {
+            if (d->scalable) continue;
+            for (const std::wstring& root : cache.themeRoots) {
+                std::wstring dirUnc = root + L"\\" + th.name + L"\\" + d->relDir + L"\\";
+                if (iconBase != iconSpec) {
+                    if (HICON hIc = LoadIconByFileOrGdiplus(dirUnc + iconSpec, desiredSize)) return hIc;
+                }
+                for (const wchar_t* ext : kRasterExts) {
+                    if (HICON hIc = LoadIconByFileOrGdiplus(dirUnc + iconBase + ext, desiredSize)) return hIc;
+                }
+            }
+        }
+        // Pass 2 within this theme: scalable SVG (or SVG fallback in fixed dirs)
+        for (const WslIconDirEntry* d : sortedDirs) {
+            for (const std::wstring& root : cache.themeRoots) {
+                std::wstring dirUnc = root + L"\\" + th.name + L"\\" + d->relDir + L"\\";
+                if (HICON hIc = LoadIconByFileOrGdiplus(dirUnc + iconBase + L".svg", desiredSize)) return hIc;
+            }
+        }
+    }
+
+    // Fallback: /usr/share/pixmaps and common hicolor paths
+    std::wstring pixBase = uncRoot + L"\\usr\\share\\pixmaps\\";
+    if (iconBase != iconSpec) {
+        if (HICON hIc = LoadIconByFileOrGdiplus(pixBase + iconSpec, desiredSize)) return hIc;
+    }
+    for (const wchar_t* ext : kRasterExts) {
+        if (HICON hIc = LoadIconByFileOrGdiplus(pixBase + iconBase + ext, desiredSize)) return hIc;
+    }
+    if (HICON hIc = LoadIconByFileOrGdiplus(pixBase + iconBase + L".svg", desiredSize)) return hIc;
+
+    static const wchar_t* kFallbackDirs[] = {
+        L"\\usr\\share\\icons\\hicolor\\48x48\\apps\\",
+        L"\\usr\\share\\icons\\hicolor\\64x64\\apps\\",
+        L"\\usr\\share\\icons\\hicolor\\128x128\\apps\\",
+        L"\\usr\\share\\icons\\hicolor\\256x256\\apps\\",
+        L"\\usr\\share\\icons\\hicolor\\512x512\\apps\\",
+        L"\\usr\\share\\icons\\hicolor\\32x32\\apps\\",
+        L"\\usr\\share\\icons\\hicolor\\scalable\\apps\\"
+    };
+    for (const wchar_t* fd : kFallbackDirs) {
+        std::wstring base = uncRoot + fd + iconBase;
+        for (const wchar_t* ext : kRasterExts) {
+            if (HICON hIc = LoadIconByFileOrGdiplus(base + ext, desiredSize)) return hIc;
+        }
+        if (HICON hIc = LoadIconByFileOrGdiplus(base + L".svg", desiredSize)) return hIc;
+    }
+    return nullptr;
 }
 
 static HICON ResolveWslIcon(const std::wstring& path, int desiredSize, bool allowWslExeFallback = true) {
@@ -1887,38 +2762,13 @@ static HICON ResolveWslIcon(const std::wstring& path, int desiredSize, bool allo
         size_t lastSlash = linuxPath.find_last_of(L'/');
         if (lastSlash != std::wstring::npos) {
             std::wstring binName = linuxPath.substr(lastSlash + 1);
-            foundDei = FindWslDesktopForBinary(uncRoot, binName, dei);
+            foundDei = FindWslDesktopForBinary(uncRoot, binName, dei, linuxPath);
         }
     }
 
-    if (foundDei && !dei.icon.empty()) {
-        std::wstring iconSpec = dei.icon;
-        if (iconSpec[0] == L'/') {
-            std::wstring winUnc = uncRoot;
-            for (wchar_t ch : iconSpec) winUnc.push_back(ch == L'/' ? L'\\' : ch);
-            if (HICON hIc = LoadIconByFileOrGdiplus(winUnc, desiredSize)) return hIc;
-            if (HICON hIc = LoadIconByFileOrGdiplus(winUnc + L".png", desiredSize)) return hIc;
-            if (HICON hIc = LoadIconByFileOrGdiplus(winUnc + L".ico", desiredSize)) return hIc;
-        } else {
-            std::wstring baseDir = uncRoot + L"\\usr\\share\\";
-            static const std::vector<std::wstring> subDirs = {
-                L"pixmaps\\",
-                L"icons\\hicolor\\48x48\\apps\\",
-                L"icons\\hicolor\\64x64\\apps\\",
-                L"icons\\hicolor\\128x128\\apps\\",
-                L"icons\\hicolor\\32x32\\apps\\",
-                L"icons\\hicolor\\256x256\\apps\\",
-                L"icons\\Adwaita\\48x48\\apps\\",
-                L"icons\\breeze\\apps\\48\\",
-                L"icons\\gnome\\48x48\\apps\\"
-            };
-            static const std::vector<std::wstring> exts = { L".png", L".ico", L".bmp", L".jpg", L"" };
-            for (const auto& sub : subDirs) {
-                for (const auto& ext : exts) {
-                    std::wstring fullUnc = baseDir + sub + iconSpec + ext;
-                    if (HICON hIc = LoadIconByFileOrGdiplus(fullUnc, desiredSize)) return hIc;
-                }
-            }
+    if (foundDei) {
+        if (HICON hIc = ResolveWslIconFromDesktopInfo(uncRoot, dei, desiredSize)) {
+            return hIc;
         }
     }
 
@@ -1958,14 +2808,16 @@ static HICON ExtractFromModuleIndex(const std::wstring& modPath, int iconIndex, 
 
 static bool TryResolveWslFromArgs(const std::wstring& args, const std::wstring& lnkPath, int desiredSize,
                                   HICON& outIcon, bool allowWslExeFallback = true) {
-    // Parse -d <distro> if present (typical for WSLg Start Menu .lnk shortcuts)
+    // Parse -d <distro> / --distribution <distro> (typical for WSLg Start Menu .lnk shortcuts)
     std::wstring distro;
     std::wstring lowArgs = ToLowerW(args);
     size_t dPos = lowArgs.find(L"-d ");
     if (dPos == std::wstring::npos) dPos = lowArgs.find(L"--distribution ");
+    if (dPos == std::wstring::npos) dPos = lowArgs.find(L"--distribution=");
     if (dPos != std::wstring::npos) {
-        size_t valStart = args.find(L' ', dPos);
+        size_t valStart = args.find_first_of(L" =", dPos);
         if (valStart != std::wstring::npos) {
+            ++valStart;
             while (valStart < args.size() && args[valStart] == L' ') ++valStart;
             if (valStart < args.size()) {
                 if (args[valStart] == L'"') {
@@ -1980,31 +2832,92 @@ static bool TryResolveWslFromArgs(const std::wstring& args, const std::wstring& 
     }
     if (distro.empty()) return false;
 
-    // Try binary/command after " -- "
-    std::wstring appName;
+    std::wstring uncRoot = L"\\\\wsl.localhost\\" + distro;
+    std::wstring cmdPart;
     size_t sepPos = args.find(L" -- ");
     if (sepPos != std::wstring::npos) {
-        std::wstring cmdPart = args.substr(sepPos + 4);
-        size_t i = 0;
-        while (i < cmdPart.size() && (cmdPart[i] == L' ' || cmdPart[i] == L'"')) ++i;
-        size_t endTok = i;
-        while (endTok < cmdPart.size() && cmdPart[endTok] != L' ' && cmdPart[endTok] != L'"') ++endTok;
-        if (endTok > i) {
-            std::wstring tok = cmdPart.substr(i, endTok - i);
-            size_t sl = tok.find_last_of(L'/');
-            appName = (sl == std::wstring::npos) ? tok : tok.substr(sl + 1);
+        cmdPart = args.substr(sepPos + 4);
+    }
+
+    std::vector<std::wstring> argTokens = SplitExecCommandTokens(cmdPart);
+    std::wstring appName = argTokens.empty() ? std::wstring() : TokenBasenameLower(argTokens[0]);
+    std::wstring lnkLabel = DeriveLabelFromPath(lnkPath);
+    std::wstring lnkLabelLow = ToLowerW(lnkLabel);
+    if (appName.empty()) {
+        appName = lnkLabelLow;
+    }
+
+    // 1. Score all cached .desktop entries (handles LibreOffice --writer, Mailspring.desktop, etc.)
+    const WslDistroCache& cache = GetWslDistroCache(uncRoot);
+    int bestScore = 0;
+    const WslCachedDesktop* best = nullptr;
+
+    for (const auto& cd : cache.desktops) {
+        int score = 0;
+
+        // Exact Name= match with clean .lnk title (e.g. "LibreOffice Writer", "Mailspring")
+        if (!lnkLabelLow.empty() && cd.nameLower == lnkLabelLow) {
+            score += 120;
+        }
+        // Case-insensitive .desktop filename match
+        if (!appName.empty() && cd.fileStemLower == appName) {
+            score += 90;
+        } else if (!lnkLabelLow.empty() && cd.fileStemLower == lnkLabelLow) {
+            score += 80;
+        }
+
+        // Command & argument matching inside Exec= (e.g. libreoffice --writer)
+        if (!argTokens.empty() && !cd.execTokens.empty()) {
+            std::wstring firstArgFull = argTokens[0];
+            std::wstring firstArgBase = TokenBasenameLower(firstArgFull);
+            std::wstring firstExecFull = cd.execTokens[0];
+            std::wstring firstExecBase = TokenBasenameLower(firstExecFull);
+
+            if (firstArgFull == firstExecFull || firstArgBase == firstExecBase) {
+                score += 75;
+                int matchedExtra = 0;
+                for (size_t ai = 1; ai < argTokens.size(); ++ai) {
+                    if (argTokens[ai].rfind(L"-", 0) == 0 || argTokens[ai].find(L'/') != std::wstring::npos) {
+                        for (size_t ei = 1; ei < cd.execTokens.size(); ++ei) {
+                            if (cd.execTokens[ei] == argTokens[ai] ||
+                                TokenBasenameLower(cd.execTokens[ei]) == TokenBasenameLower(argTokens[ai])) {
+                                matchedExtra += 35;
+                                break;
+                            }
+                        }
+                    }
+                }
+                score += matchedExtra;
+                if (argTokens.size() == 1 && cd.execTokens.size() == 1) {
+                    score += 15;
+                }
+            }
+        }
+
+        if (score > 0 && !cd.info.noDisplay) {
+            score += 10;
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            best = &cd;
         }
     }
-    if (appName.empty()) {
-        appName = DeriveLabelFromPath(lnkPath);
+
+    if (best && bestScore >= 75) {
+        if (HICON hIc = ResolveWslIconFromDesktopInfo(uncRoot, best->info, desiredSize)) {
+            outIcon = hIc;
+            return true;
+        }
     }
+
+    // 2. Fallback direct filename check if cache missed or had no match
     if (!appName.empty()) {
-        std::wstring deskPath = L"\\\\wsl.localhost\\" + distro + L"\\usr\\share\\applications\\" + appName + L".desktop";
+        std::wstring deskPath = uncRoot + L"\\usr\\share\\applications\\" + appName + L".desktop";
         outIcon = ResolveWslIcon(deskPath, desiredSize, allowWslExeFallback);
         if (outIcon) return true;
         std::wstring lowName = ToLowerW(appName);
         if (lowName != appName) {
-            deskPath = L"\\\\wsl.localhost\\" + distro + L"\\usr\\share\\applications\\" + lowName + L".desktop";
+            deskPath = uncRoot + L"\\usr\\share\\applications\\" + lowName + L".desktop";
             outIcon = ResolveWslIcon(deskPath, desiredSize, allowWslExeFallback);
             if (outIcon) return true;
         }
@@ -2033,7 +2946,7 @@ static HICON LoadShortcutIcon(const std::wstring& lnkPath, int desiredSize, int 
                 bool isWslTarget = hasTarget && (tgtLow.find(L"wslg.exe") != std::wstring::npos ||
                                                  tgtLow.find(L"wsl.exe") != std::wstring::npos);
 
-                // For WSLg Start Menu shortcuts, prefer native full-size Linux PNG/ICO over the shrunken Tux-overlaid .ico
+                // For WSLg Start Menu shortcuts, prefer native full-size Linux PNG/ICO/SVG over the shrunken Tux-overlaid .ico
                 if (isWslTarget) {
                     HICON hWsl = nullptr;
                     if (TryResolveWslFromArgs(args, lnkPath, desiredSize, hWsl, false) && hWsl) {
@@ -2055,6 +2968,8 @@ static HICON LoadShortcutIcon(const std::wstring& lnkPath, int desiredSize, int 
                             if (expLow.size() >= 4 && expLow.rfind(L".ico") == expLow.size() - 4) {
                                 hIcon = static_cast<HICON>(LoadImageW(nullptr, expanded, IMAGE_ICON,
                                                                       desiredSize, desiredSize, LR_LOADFROMFILE));
+                            } else if (expLow.size() >= 4 && expLow.rfind(L".svg") == expLow.size() - 4) {
+                                hIcon = LoadSvgFileDirect2D(expStr, desiredSize);
                             } else if (expLow.size() >= 4 &&
                                        (expLow.rfind(L".png") == expLow.size() - 4 ||
                                         expLow.rfind(L".bmp") == expLow.size() - 4 ||
@@ -2350,6 +3265,10 @@ static HICON LoadScaledIcon(const std::wstring& path, int desiredSize, int depth
         if (hIc) return hIc;
     }
 
+    if (low.size() >= 4 && low.rfind(L".svg") == low.size() - 4) {
+        if (HICON hSvgIc = LoadSvgFileDirect2D(path, desiredSize)) return hSvgIc;
+    }
+
     if (low.size() >= 4 && low.rfind(L".lnk") == low.size() - 4) {
         HICON hLnkIc = LoadShortcutIcon(path, desiredSize, depth);
         if (hLnkIc) return hLnkIc;
@@ -2554,7 +3473,7 @@ static std::wstring DeriveLabelForItem(const std::wstring& path) {
             if (lastSlash != std::wstring::npos) {
                 std::wstring binName = linuxPath.substr(lastSlash + 1);
                 DesktopEntryInfo dei{};
-                if (FindWslDesktopForBinary(GetWslUncRoot(path, distro), binName, dei) && !dei.name.empty()) {
+                if (FindWslDesktopForBinary(GetWslUncRoot(path, distro), binName, dei, linuxPath) && !dei.name.empty()) {
                     return dei.name;
                 }
             }
@@ -2633,7 +3552,16 @@ static bool ParseWslDesktopFile(const std::wstring& desktopPath, DesktopEntryInf
             }
             info.exec = Utf8OrAnsiToWide(TrimA(ex));
         } else if (trim.rfind("Icon=", 0) == 0 && info.icon.empty()) {
-            info.icon = Utf8OrAnsiToWide(TrimA(trim.substr(5)));
+            std::string iv = TrimA(trim.substr(5));
+            while (!iv.empty() && (iv.front() == '"' || iv.front() == '\'')) iv.erase(iv.begin());
+            while (!iv.empty() && (iv.back() == '"' || iv.back() == '\'')) iv.pop_back();
+            info.icon = Utf8OrAnsiToWide(TrimA(iv));
+        } else if (trim.rfind("Type=", 0) == 0 && info.type.empty()) {
+            info.type = Utf8OrAnsiToWide(TrimA(trim.substr(5)));
+        } else if (trim.rfind("NoDisplay=", 0) == 0 || trim.rfind("Hidden=", 0) == 0) {
+            size_t eqPos = trim.find('=');
+            std::string val = (eqPos == std::string::npos) ? "" : ToLowerA(TrimA(trim.substr(eqPos + 1)));
+            if (val == "true" || val == "1") info.noDisplay = true;
         } else if (trim.rfind("Terminal=", 0) == 0) {
             std::string val = ToLowerA(TrimA(trim.substr(9)));
             info.terminal = (val == "true" || val == "1");
