@@ -46,20 +46,6 @@
 #include <gdiplus.h>
 #include <wincodec.h>
 #include <d2d1.h>
-#if defined(__has_include)
-#if __has_include(<d2d1_1.h>)
-#include <d2d1_1.h>
-#endif
-#if __has_include(<d2d1_2.h>)
-#include <d2d1_2.h>
-#endif
-#if __has_include(<d2d1_3.h>)
-#include <d2d1_3.h>
-#endif
-#if __has_include(<d2d1svg.h>)
-#include <d2d1svg.h>
-#endif
-#endif
 
 #include <algorithm>
 #include <cctype>
@@ -1988,39 +1974,28 @@ static HICON LoadSvgFileDirect2D(const std::wstring& path, int desiredSize) {
         return nullptr;
     }
 
-#if defined(__ID2D1DeviceContext5_INTERFACE_DEFINED__) && defined(__ID2D1SvgDocument_INTERFACE_DEFINED__)
-    using BbD2D1SvgDocument = ID2D1SvgDocument;
-    using BbD2D1DeviceContext5 = ID2D1DeviceContext5;
-#elif defined(__ID2D1DeviceContext4_INTERFACE_DEFINED__)
-    struct BbD2D1SvgDocument : public IUnknown {
-    };
-    struct BbD2D1DeviceContext5 : public ID2D1DeviceContext4 {
-        virtual HRESULT STDMETHODCALLTYPE CreateSvgDocument(
-            IStream* inputXmlStream,
-            D2D1_SIZE_F viewportSize,
-            BbD2D1SvgDocument** svgDocument) = 0;
-        virtual void STDMETHODCALLTYPE DrawSvgDocument(
-            BbD2D1SvgDocument* svgDocument) = 0;
-    };
-#endif
-
-#if defined(__ID2D1DeviceContext4_INTERFACE_DEFINED__) || (defined(__ID2D1DeviceContext5_INTERFACE_DEFINED__) && defined(__ID2D1SvgDocument_INTERFACE_DEFINED__))
     IWICBitmap* pWicBmp = nullptr;
     ID2D1Factory* pD2DFactory = nullptr;
     ID2D1RenderTarget* pRT = nullptr;
-    BbD2D1DeviceContext5* pDC5 = nullptr;
+    IUnknown* pDC5 = nullptr;
     IStream* pStream = nullptr;
-    BbD2D1SvgDocument* pSvgDoc = nullptr;
+    IUnknown* pSvgDoc = nullptr;
     HICON hIcon = nullptr;
 
     do {
         hr = pWicFactory->CreateBitmap(static_cast<UINT>(desiredSize), static_cast<UINT>(desiredSize),
                                        kGUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &pWicBmp);
-        if (FAILED(hr) || !pWicBmp) break;
+        if (FAILED(hr) || !pWicBmp) {
+            DndLog(L"LoadSvgFileDirect2D WIC CreateBitmap failed hr=0x%08X", static_cast<unsigned>(hr));
+            break;
+        }
 
         hr = pD2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, kIID_ID2D1Factory, nullptr,
                                  reinterpret_cast<void**>(&pD2DFactory));
-        if (FAILED(hr) || !pD2DFactory) break;
+        if (FAILED(hr) || !pD2DFactory) {
+            DndLog(L"LoadSvgFileDirect2D D2D1CreateFactory failed hr=0x%08X", static_cast<unsigned>(hr));
+            break;
+        }
 
         D2D1_RENDER_TARGET_PROPERTIES rtProps{};
         rtProps.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
@@ -2032,13 +2007,37 @@ static HICON LoadSvgFileDirect2D(const std::wstring& path, int desiredSize) {
         rtProps.minLevel = D2D1_FEATURE_LEVEL_DEFAULT;
 
         hr = pD2DFactory->CreateWicBitmapRenderTarget(pWicBmp, &rtProps, &pRT);
-        if (FAILED(hr) || !pRT) break;
+        if (FAILED(hr) || !pRT) {
+            DndLog(L"LoadSvgFileDirect2D CreateWicBitmapRenderTarget failed hr=0x%08X", static_cast<unsigned>(hr));
+            break;
+        }
 
         hr = pRT->QueryInterface(kIID_ID2D1DeviceContext5, reinterpret_cast<void**>(&pDC5));
         if (FAILED(hr) || !pDC5) {
             DndLog(L"LoadSvgFileDirect2D ID2D1DeviceContext5 unavailable hr=0x%08X", static_cast<unsigned>(hr));
             break;
         }
+
+        void** dc5Vtbl = nullptr;
+        std::memcpy(&dc5Vtbl, pDC5, sizeof(dc5Vtbl));
+        if (!dc5Vtbl) break;
+
+        // Verified Windows SDK COM vtable layout (IUnknown + ID2D1Resource + ID2D1RenderTarget +
+        // ID2D1DeviceContext + ID2D1DeviceContext1..4 = 115 slots; DC5[0]=CreateSvgDocument, DC5[1]=DrawSvgDocument).
+        using PFN_DC5_CreateSvgDocument = HRESULT (STDMETHODCALLTYPE*)(
+            void* thisPtr,
+            IStream* inputXmlStream,
+            D2D1_SIZE_F viewportSize,
+            IUnknown** svgDocument);
+        using PFN_DC5_DrawSvgDocument = void (STDMETHODCALLTYPE*)(
+            void* thisPtr,
+            IUnknown* svgDocument);
+
+        PFN_DC5_CreateSvgDocument pfnCreateSvgDocument = nullptr;
+        PFN_DC5_DrawSvgDocument pfnDrawSvgDocument = nullptr;
+        std::memcpy(&pfnCreateSvgDocument, &dc5Vtbl[115], sizeof(pfnCreateSvgDocument));
+        std::memcpy(&pfnDrawSvgDocument, &dc5Vtbl[116], sizeof(pfnDrawSvgDocument));
+        if (!pfnCreateSvgDocument || !pfnDrawSvgDocument) break;
 
         HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, svgBytes.size());
         if (!hMem) break;
@@ -2053,6 +2052,7 @@ static HICON LoadSvgFileDirect2D(const std::wstring& path, int desiredSize) {
         hr = CreateStreamOnHGlobal(hMem, TRUE, &pStream);
         if (FAILED(hr) || !pStream) {
             GlobalFree(hMem);
+            DndLog(L"LoadSvgFileDirect2D CreateStreamOnHGlobal failed hr=0x%08X", static_cast<unsigned>(hr));
             break;
         }
 
@@ -2063,27 +2063,32 @@ static HICON LoadSvgFileDirect2D(const std::wstring& path, int desiredSize) {
         float vpW = hasExplicitSize ? svgW : static_cast<float>(desiredSize);
         float vpH = hasExplicitSize ? svgH : static_cast<float>(desiredSize);
 
-        hr = pDC5->CreateSvgDocument(pStream, D2D1_SIZE_F{ vpW, vpH }, &pSvgDoc);
+        hr = pfnCreateSvgDocument(pDC5, pStream, D2D1_SIZE_F{ vpW, vpH }, &pSvgDoc);
         if (FAILED(hr) || !pSvgDoc) {
             DndLog(L"LoadSvgFileDirect2D CreateSvgDocument failed hr=0x%08X path=%s",
                    static_cast<unsigned>(hr), path.c_str());
             break;
         }
 
-        pDC5->BeginDraw();
-        D2D1_COLOR_F clearCol{ 0.0f, 0.0f, 0.0f, 0.0f };
-        pDC5->Clear(&clearCol);
+        ID2D1RenderTarget* pDrawRT = reinterpret_cast<ID2D1RenderTarget*>(pDC5);
+        pDrawRT->BeginDraw();
+        D2D1_COLOR_F clearCol{};
+        pDrawRT->Clear(&clearCol);
         if (hasExplicitSize && svgW > 0.0f && svgH > 0.0f) {
             float sx = static_cast<float>(desiredSize) / svgW;
             float sy = static_cast<float>(desiredSize) / svgH;
             float sc = (std::min)(sx, sy);
             float dx = (static_cast<float>(desiredSize) - svgW * sc) * 0.5f;
             float dy = (static_cast<float>(desiredSize) - svgH * sc) * 0.5f;
-            D2D1_MATRIX_3X2_F xf = { sc, 0.0f, 0.0f, sc, dx, dy };
-            pDC5->SetTransform(&xf);
+            D2D1_MATRIX_3X2_F xf{};
+            xf._11 = sc;
+            xf._22 = sc;
+            xf._31 = dx;
+            xf._32 = dy;
+            pDrawRT->SetTransform(&xf);
         }
-        pDC5->DrawSvgDocument(pSvgDoc);
-        hr = pDC5->EndDraw(nullptr, nullptr);
+        pfnDrawSvgDocument(pDC5, pSvgDoc);
+        hr = pDrawRT->EndDraw(nullptr, nullptr);
         if (FAILED(hr)) {
             DndLog(L"LoadSvgFileDirect2D EndDraw failed hr=0x%08X path=%s",
                    static_cast<unsigned>(hr), path.c_str());
@@ -2098,7 +2103,13 @@ static HICON LoadSvgFileDirect2D(const std::wstring& path, int desiredSize) {
                                     PixelFormat32bppPARGB, pixels.data());
             if (gdipBmp.GetLastStatus() == Gdiplus::Ok) {
                 gdipBmp.GetHICON(&hIcon);
+            } else {
+                DndLog(L"LoadSvgFileDirect2D Gdiplus Bitmap status=%d path=%s",
+                       static_cast<int>(gdipBmp.GetLastStatus()), path.c_str());
             }
+        } else {
+            DndLog(L"LoadSvgFileDirect2D CopyPixels failed hr=0x%08X path=%s",
+                   static_cast<unsigned>(hr), path.c_str());
         }
     } while (false);
 
@@ -2110,13 +2121,6 @@ static HICON LoadSvgFileDirect2D(const std::wstring& path, int desiredSize) {
     if (pWicBmp) pWicBmp->Release();
     pWicFactory->Release();
     return hIcon;
-#else
-    (void)kIID_ID2D1Factory;
-    (void)kIID_ID2D1DeviceContext5;
-    (void)kGUID_WICPixelFormat32bppPBGRA;
-    pWicFactory->Release();
-    return nullptr;
-#endif
 }
 
 static HICON LoadImageFileGdiplus(const std::wstring& path, int desiredSize) {
@@ -2193,8 +2197,15 @@ struct WslIconDirEntry {
     int contextRank = 5;
 };
 
+struct WslIconDirIndex {
+    bool scanned = false;
+    bool exists = false;
+    std::unordered_map<std::wstring, std::wstring> files;
+};
+
 struct WslParsedTheme {
     std::wstring name;
+    std::vector<std::wstring> baseDirs;
     std::vector<std::wstring> inherits;
     std::vector<WslIconDirEntry> dirs;
 };
@@ -2214,6 +2225,8 @@ struct WslDistroCache {
     std::vector<std::wstring> themeOrder;
     std::unordered_map<std::wstring, WslParsedTheme> themes;
     std::vector<WslCachedDesktop> desktops;
+    std::unordered_map<std::wstring, WslIconDirIndex> dirFileCache;
+    std::unordered_map<std::wstring, std::wstring> resolvedIconFileCache;
 };
 
 static std::vector<std::wstring> SplitExecCommandTokens(const std::wstring& cmd) {
@@ -2337,8 +2350,7 @@ static int ContextRankFromStrA(const std::string& ctxLower) {
     if (ctxLower == "places") return 3;
     if (ctxLower == "devices") return 4;
     if (ctxLower == "status") return 5;
-    if (ctxLower == "mimetypes") return 6;
-    if (ctxLower == "animations" || ctxLower == "stock") return 8;
+    if (ctxLower == "mimetypes" || ctxLower == "animations" || ctxLower == "stock") return 8;
     return 5;
 }
 
@@ -2415,18 +2427,30 @@ static bool ParseWslIconThemeIndex(const std::wstring& themeDir, const std::wstr
     }
 
     for (const auto& d : rawDirs) {
+        std::string dLow = ToLowerA(d);
         auto it = dirMeta.find(d);
         if (it != dirMeta.end()) {
-            if (it->second.contextRank >= 8) continue; // Skip animations/stock
-            out.dirs.push_back(it->second);
+            WslIconDirEntry entry = it->second;
+            if (entry.contextRank >= 8) continue; // Skip mimetypes/animations/stock
+            if (entry.contextRank == 5 &&
+                (dLow.find("/apps") != std::string::npos || dLow.rfind("apps/", 0) == 0)) {
+                entry.contextRank = 0;
+            }
+            out.dirs.push_back(std::move(entry));
         } else {
+            if (dLow.find("mimetypes") != std::string::npos ||
+                dLow.find("animations") != std::string::npos ||
+                dLow.find("stock") != std::string::npos) {
+                continue;
+            }
             WslIconDirEntry e{};
             std::wstring wd = Utf8OrAnsiToWide(d);
             for (wchar_t& ch : wd) {
                 if (ch == L'/') ch = L'\\';
             }
             e.relDir = wd;
-            if (ToLowerA(d).find("scalable") != std::string::npos) e.scalable = true;
+            if (dLow.find("scalable") != std::string::npos) e.scalable = true;
+            if (dLow.find("apps") != std::string::npos) e.contextRank = 0;
             out.dirs.push_back(e);
         }
     }
@@ -2473,7 +2497,7 @@ static void CollectDesktopFilesInDir(const std::wstring& dirPath, int depth, std
     FindClose(hFind);
 }
 
-static const WslDistroCache& GetWslDistroCache(const std::wstring& uncRoot) {
+static WslDistroCache& GetWslDistroCache(const std::wstring& uncRoot) {
     static std::unordered_map<std::wstring, WslDistroCache> g_wslCaches;
     std::wstring key = ToLowerW(uncRoot);
     auto it = g_wslCaches.find(key);
@@ -2484,21 +2508,38 @@ static const WslDistroCache& GetWslDistroCache(const std::wstring& uncRoot) {
     WslDistroCache& cache = g_wslCaches[key];
     cache.initialized = true;
 
+    auto addExistingThemeRoot = [&](const std::wstring& rootPath) {
+        DWORD a = GetFileAttributesW(rootPath.c_str());
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) {
+            cache.themeRoots.push_back(rootPath);
+        }
+    };
+
     std::vector<std::wstring> homes = EnumerateWslHomeDirs(uncRoot);
     for (const auto& h : homes) {
-        std::wstring iconsLocal = h + L"\\.local\\share\\icons";
-        DWORD a1 = GetFileAttributesW(iconsLocal.c_str());
-        if (a1 != INVALID_FILE_ATTRIBUTES && (a1 & FILE_ATTRIBUTE_DIRECTORY)) {
-            cache.themeRoots.push_back(iconsLocal);
-        }
-        std::wstring iconsDot = h + L"\\.icons";
-        DWORD a2 = GetFileAttributesW(iconsDot.c_str());
-        if (a2 != INVALID_FILE_ATTRIBUTES && (a2 & FILE_ATTRIBUTE_DIRECTORY)) {
-            cache.themeRoots.push_back(iconsDot);
+        addExistingThemeRoot(h + L"\\.local\\share\\icons");
+        addExistingThemeRoot(h + L"\\.icons");
+    }
+    addExistingThemeRoot(uncRoot + L"\\usr\\local\\share\\icons");
+    addExistingThemeRoot(uncRoot + L"\\usr\\share\\icons");
+
+    // Pre-index theme subdirectories inside each existing themeRoot once
+    std::vector<std::unordered_map<std::wstring, std::wstring>> rootSubdirs(cache.themeRoots.size());
+    for (size_t ri = 0; ri < cache.themeRoots.size(); ++ri) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE hF = FindFirstFileW((cache.themeRoots[ri] + L"\\*").c_str(), &fd);
+        if (hF != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    std::wstring fn = fd.cFileName;
+                    if (fn != L"." && fn != L"..") {
+                        rootSubdirs[ri][ToLowerW(fn)] = fn;
+                    }
+                }
+            } while (FindNextFileW(hF, &fd));
+            FindClose(hF);
         }
     }
-    cache.themeRoots.push_back(uncRoot + L"\\usr\\local\\share\\icons");
-    cache.themeRoots.push_back(uncRoot + L"\\usr\\share\\icons");
 
     // 1. Discover active GTK/MATE icon theme
     std::vector<std::wstring> seedThemes;
@@ -2536,32 +2577,26 @@ static const WslDistroCache& GetWslDistroCache(const std::wstring& uncRoot) {
         bool loadedAny = false;
         WslParsedTheme merged{};
         merged.name = tName;
+        std::unordered_map<std::wstring, bool> seenRelDirs;
 
-        for (const auto& root : cache.themeRoots) {
-            std::wstring dir = root + L"\\" + tName;
-            DWORD da = GetFileAttributesW(dir.c_str());
-            if (da == INVALID_FILE_ATTRIBUTES || !(da & FILE_ATTRIBUTE_DIRECTORY)) {
-                // Case-insensitive directory lookup inside theme root for exact case on WSL Plan9
-                WIN32_FIND_DATAW fd{};
-                HANDLE hF = FindFirstFileW((root + L"\\*").c_str(), &fd);
-                if (hF != INVALID_HANDLE_VALUE) {
-                    do {
-                        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && ToLowerW(fd.cFileName) == tLow) {
-                            dir = root + L"\\" + fd.cFileName;
-                            merged.name = fd.cFileName;
-                            da = fd.dwFileAttributes;
-                            break;
-                        }
-                    } while (FindNextFileW(hF, &fd));
-                    FindClose(hF);
-                }
-            }
-            if (da != INVALID_FILE_ATTRIBUTES && (da & FILE_ATTRIBUTE_DIRECTORY)) {
-                WslParsedTheme parsed{};
-                if (ParseWslIconThemeIndex(dir, merged.name, parsed)) {
-                    loadedAny = true;
-                    for (const auto& inh : parsed.inherits) merged.inherits.push_back(inh);
-                    for (const auto& d : parsed.dirs) merged.dirs.push_back(d);
+        for (size_t ri = 0; ri < cache.themeRoots.size(); ++ri) {
+            auto subIt = rootSubdirs[ri].find(tLow);
+            if (subIt == rootSubdirs[ri].end()) continue;
+
+            std::wstring dir = cache.themeRoots[ri] + L"\\" + subIt->second;
+            merged.name = subIt->second;
+            merged.baseDirs.push_back(dir);
+
+            WslParsedTheme parsed{};
+            if (ParseWslIconThemeIndex(dir, subIt->second, parsed)) {
+                loadedAny = true;
+                for (const auto& inh : parsed.inherits) merged.inherits.push_back(inh);
+                for (const auto& d : parsed.dirs) {
+                    std::wstring relLow = ToLowerW(d.relDir);
+                    if (seenRelDirs.find(relLow) == seenRelDirs.end()) {
+                        seenRelDirs[relLow] = true;
+                        merged.dirs.push_back(d);
+                    }
                 }
             }
         }
@@ -2647,6 +2682,55 @@ static bool FindWslDesktopForBinary(const std::wstring& uncRoot, const std::wstr
     return false;
 }
 
+static const WslIconDirIndex& GetOrScanWslIconDir(WslDistroCache& cache, const std::wstring& dirUncRaw) {
+    std::wstring dirUnc = dirUncRaw;
+    while (!dirUnc.empty() && dirUnc.back() == L'\\') dirUnc.pop_back();
+    std::wstring key = ToLowerW(dirUnc);
+    WslIconDirIndex& idx = cache.dirFileCache[key];
+    if (idx.scanned) return idx;
+    idx.scanned = true;
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW((dirUnc + L"\\*").c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        idx.exists = false;
+        return idx;
+    }
+    idx.exists = true;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring fname = fd.cFileName;
+        std::wstring low = ToLowerW(fname);
+        if (low.size() >= 4) {
+            std::wstring ext = low.substr(low.size() - 4);
+            if (ext == L".png" || ext == L".svg" || ext == L".ico" || ext == L".bmp" || ext == L".jpg") {
+                idx.files[low] = fname;
+            }
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+    return idx;
+}
+
+static HICON TryLoadCachedIconFromDir(WslDistroCache& cache, const std::wstring& dirUncRaw,
+                                      const std::wstring& candidateFileName, int desiredSize,
+                                      std::wstring& outMatchedPath) {
+    std::wstring dirUnc = dirUncRaw;
+    while (!dirUnc.empty() && dirUnc.back() == L'\\') dirUnc.pop_back();
+    const WslIconDirIndex& idx = GetOrScanWslIconDir(cache, dirUnc);
+    if (!idx.exists) return nullptr;
+
+    auto it = idx.files.find(ToLowerW(candidateFileName));
+    if (it == idx.files.end()) return nullptr;
+
+    std::wstring fullPath = dirUnc + L"\\" + it->second;
+    if (HICON hIc = LoadIconByFileOrGdiplus(fullPath, desiredSize)) {
+        outMatchedPath = fullPath;
+        return hIc;
+    }
+    return nullptr;
+}
+
 static HICON ResolveWslIconFromDesktopInfo(const std::wstring& uncRoot, const DesktopEntryInfo& dei, int desiredSize) {
     if (dei.icon.empty()) return nullptr;
 
@@ -2672,78 +2756,123 @@ static HICON ResolveWslIconFromDesktopInfo(const std::wstring& uncRoot, const De
         }
     }
 
-    const WslDistroCache& cache = GetWslDistroCache(uncRoot);
-    static const wchar_t* kRasterExts[] = { L".png", L".ico", L".bmp", L".jpg" };
-
-    // Follow active GTK/MATE icon theme -> Inherits chain -> hicolor
-    for (const std::wstring& themeKey : cache.themeOrder) {
-        auto it = cache.themes.find(themeKey);
-        if (it == cache.themes.end()) continue;
-        const WslParsedTheme& th = it->second;
-
-        std::vector<const WslIconDirEntry*> sortedDirs;
-        sortedDirs.reserve(th.dirs.size());
-        for (const auto& d : th.dirs) sortedDirs.push_back(&d);
-
-        std::stable_sort(sortedDirs.begin(), sortedDirs.end(),
-            [desiredSize](const WslIconDirEntry* a, const WslIconDirEntry* b) {
-                auto rankDir = [desiredSize](const WslIconDirEntry* d) -> int {
-                    if (d->scalable) return 100000 + d->contextRank * 100;
-                    int diff = d->size - desiredSize;
-                    int distScore = (diff >= 0) ? (diff * 10) : ((-diff) * 25 + 500);
-                    return distScore + d->contextRank * 50;
-                };
-                return rankDir(a) < rankDir(b);
-            });
-
-        // Pass 1 within this theme: raster images (PNG/ICO/BMP/JPG)
-        for (const WslIconDirEntry* d : sortedDirs) {
-            if (d->scalable) continue;
-            for (const std::wstring& root : cache.themeRoots) {
-                std::wstring dirUnc = root + L"\\" + th.name + L"\\" + d->relDir + L"\\";
-                if (iconBase != iconSpec) {
-                    if (HICON hIc = LoadIconByFileOrGdiplus(dirUnc + iconSpec, desiredSize)) return hIc;
-                }
-                for (const wchar_t* ext : kRasterExts) {
-                    if (HICON hIc = LoadIconByFileOrGdiplus(dirUnc + iconBase + ext, desiredSize)) return hIc;
-                }
-            }
-        }
-        // Pass 2 within this theme: scalable SVG (or SVG fallback in fixed dirs)
-        for (const WslIconDirEntry* d : sortedDirs) {
-            for (const std::wstring& root : cache.themeRoots) {
-                std::wstring dirUnc = root + L"\\" + th.name + L"\\" + d->relDir + L"\\";
-                if (HICON hIc = LoadIconByFileOrGdiplus(dirUnc + iconBase + L".svg", desiredSize)) return hIc;
-            }
-        }
+    WslDistroCache& cache = GetWslDistroCache(uncRoot);
+    std::wstring memoKey = iconLow + L"|" + std::to_wstring(desiredSize);
+    auto memoIt = cache.resolvedIconFileCache.find(memoKey);
+    if (memoIt != cache.resolvedIconFileCache.end()) {
+        if (memoIt->second.empty()) return nullptr;
+        return LoadIconByFileOrGdiplus(memoIt->second, desiredSize);
     }
 
-    // Fallback: /usr/share/pixmaps and common hicolor paths
-    std::wstring pixBase = uncRoot + L"\\usr\\share\\pixmaps\\";
+    static const wchar_t* kRasterExts[] = { L".png", L".ico", L".bmp", L".jpg" };
+    std::wstring matchedPath;
+
+    auto searchThemeSet = [&](int minRank, int maxRank) -> HICON {
+        for (const std::wstring& themeKey : cache.themeOrder) {
+            auto it = cache.themes.find(themeKey);
+            if (it == cache.themes.end()) continue;
+            const WslParsedTheme& th = it->second;
+            if (th.baseDirs.empty()) continue;
+
+            std::vector<const WslIconDirEntry*> sortedDirs;
+            sortedDirs.reserve(th.dirs.size());
+            for (const auto& d : th.dirs) {
+                if (d.contextRank >= minRank && d.contextRank <= maxRank) {
+                    sortedDirs.push_back(&d);
+                }
+            }
+            if (sortedDirs.empty()) continue;
+
+            std::stable_sort(sortedDirs.begin(), sortedDirs.end(),
+                [desiredSize](const WslIconDirEntry* a, const WslIconDirEntry* b) {
+                    auto rankDir = [desiredSize](const WslIconDirEntry* d) -> int {
+                        if (d->scalable) return 100000 + d->contextRank * 100;
+                        int diff = d->size - desiredSize;
+                        int distScore = (diff >= 0) ? (diff * 10) : ((-diff) * 25 + 500);
+                        return distScore + d->contextRank * 50;
+                    };
+                    return rankDir(a) < rankDir(b);
+                });
+
+            // Pass 1 within this theme: raster images (PNG/ICO/BMP/JPG)
+            for (const WslIconDirEntry* d : sortedDirs) {
+                if (d->scalable) continue;
+                for (const std::wstring& baseDir : th.baseDirs) {
+                    std::wstring dirUnc = baseDir + L"\\" + d->relDir;
+                    if (iconBase != iconSpec) {
+                        if (HICON hIc = TryLoadCachedIconFromDir(cache, dirUnc, iconSpec, desiredSize, matchedPath)) return hIc;
+                    }
+                    for (const wchar_t* ext : kRasterExts) {
+                        if (HICON hIc = TryLoadCachedIconFromDir(cache, dirUnc, iconBase + ext, desiredSize, matchedPath)) return hIc;
+                    }
+                }
+            }
+            // Pass 2 within this theme: scalable SVG (or SVG fallback in fixed dirs)
+            for (const WslIconDirEntry* d : sortedDirs) {
+                for (const std::wstring& baseDir : th.baseDirs) {
+                    std::wstring dirUnc = baseDir + L"\\" + d->relDir;
+                    if (HICON hIc = TryLoadCachedIconFromDir(cache, dirUnc, iconBase + L".svg", desiredSize, matchedPath)) return hIc;
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    // Pass 1: Applications (apps/) only across active theme -> Inherits -> hicolor
+    if (HICON hIc = searchThemeSet(0, 0)) {
+        cache.resolvedIconFileCache[memoKey] = matchedPath;
+        return hIc;
+    }
+
+    // Pass 2: /usr/share/pixmaps and common hicolor apps paths (all directory-indexed once)
+    std::wstring pixDir = uncRoot + L"\\usr\\share\\pixmaps";
     if (iconBase != iconSpec) {
-        if (HICON hIc = LoadIconByFileOrGdiplus(pixBase + iconSpec, desiredSize)) return hIc;
+        if (HICON hIc = TryLoadCachedIconFromDir(cache, pixDir, iconSpec, desiredSize, matchedPath)) {
+            cache.resolvedIconFileCache[memoKey] = matchedPath;
+            return hIc;
+        }
     }
     for (const wchar_t* ext : kRasterExts) {
-        if (HICON hIc = LoadIconByFileOrGdiplus(pixBase + iconBase + ext, desiredSize)) return hIc;
+        if (HICON hIc = TryLoadCachedIconFromDir(cache, pixDir, iconBase + ext, desiredSize, matchedPath)) {
+            cache.resolvedIconFileCache[memoKey] = matchedPath;
+            return hIc;
+        }
     }
-    if (HICON hIc = LoadIconByFileOrGdiplus(pixBase + iconBase + L".svg", desiredSize)) return hIc;
+    if (HICON hIc = TryLoadCachedIconFromDir(cache, pixDir, iconBase + L".svg", desiredSize, matchedPath)) {
+        cache.resolvedIconFileCache[memoKey] = matchedPath;
+        return hIc;
+    }
 
     static const wchar_t* kFallbackDirs[] = {
-        L"\\usr\\share\\icons\\hicolor\\48x48\\apps\\",
-        L"\\usr\\share\\icons\\hicolor\\64x64\\apps\\",
-        L"\\usr\\share\\icons\\hicolor\\128x128\\apps\\",
-        L"\\usr\\share\\icons\\hicolor\\256x256\\apps\\",
-        L"\\usr\\share\\icons\\hicolor\\512x512\\apps\\",
-        L"\\usr\\share\\icons\\hicolor\\32x32\\apps\\",
-        L"\\usr\\share\\icons\\hicolor\\scalable\\apps\\"
+        L"\\usr\\share\\icons\\hicolor\\48x48\\apps",
+        L"\\usr\\share\\icons\\hicolor\\64x64\\apps",
+        L"\\usr\\share\\icons\\hicolor\\128x128\\apps",
+        L"\\usr\\share\\icons\\hicolor\\256x256\\apps",
+        L"\\usr\\share\\icons\\hicolor\\512x512\\apps",
+        L"\\usr\\share\\icons\\hicolor\\32x32\\apps",
+        L"\\usr\\share\\icons\\hicolor\\scalable\\apps"
     };
     for (const wchar_t* fd : kFallbackDirs) {
-        std::wstring base = uncRoot + fd + iconBase;
+        std::wstring fDir = uncRoot + fd;
         for (const wchar_t* ext : kRasterExts) {
-            if (HICON hIc = LoadIconByFileOrGdiplus(base + ext, desiredSize)) return hIc;
+            if (HICON hIc = TryLoadCachedIconFromDir(cache, fDir, iconBase + ext, desiredSize, matchedPath)) {
+                cache.resolvedIconFileCache[memoKey] = matchedPath;
+                return hIc;
+            }
         }
-        if (HICON hIc = LoadIconByFileOrGdiplus(base + L".svg", desiredSize)) return hIc;
+        if (HICON hIc = TryLoadCachedIconFromDir(cache, fDir, iconBase + L".svg", desiredSize, matchedPath)) {
+            cache.resolvedIconFileCache[memoKey] = matchedPath;
+            return hIc;
+        }
     }
+
+    // Pass 3: Fallback only if missing in apps/pixmaps (e.g. MATE Search Tool using actions/system-search)
+    if (HICON hIc = searchThemeSet(1, 5)) {
+        cache.resolvedIconFileCache[memoKey] = matchedPath;
+        return hIc;
+    }
+
+    cache.resolvedIconFileCache[memoKey] = std::wstring();
     return nullptr;
 }
 
