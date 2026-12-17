@@ -90,6 +90,4 @@ You are very welcome to share feedback, report bugs, or fork the repository to a
 
 ## License
 
-*Built with the assistance of AI.*
-
 This project is licensed under the **GNU General Public License v3.0 (GPLv3)** — see the [LICENSE](LICENSE) file for details.
